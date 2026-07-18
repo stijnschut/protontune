@@ -429,7 +429,7 @@ def _view_recommendations() -> None:
 
         always_add = get_always_add().strip()
         if always_add:
-            table.add_row("Personal add-on", f"[green]{always_add}[/]")
+            table.add_row("Personal add-on", f"[green]{always_add}[/] (before gamemoderun)")
 
         table.add_row("Confidence", f"{rec.score_confidence:.0%} ({rec.total_reports_scored} reports)")
 
@@ -561,10 +561,13 @@ def _apply_optimizations() -> None:
             if sys_preferred_proton:
                 proton_name = sys_preferred_proton
 
-            # User's personal always-add options
+            # User's personal always-add options — inserted before %command%
             always_add = get_always_add().strip()
             if always_add:
-                launch_opts = f"{launch_opts.rstrip()} {always_add}".rstrip()
+                trailer = _DEFAULT_TRAILER
+                launch_opts = launch_opts.replace(
+                    trailer, f"{always_add} {trailer}"
+                )
 
             to_apply.append((
                 game,
