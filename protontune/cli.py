@@ -27,6 +27,7 @@ from protontune.config import (
 )
 from protontune.exceptions import (
     add_exclusion,
+    get_always_add,
     get_forced_options,
     get_forced_proton,
     is_excluded,
@@ -424,6 +425,11 @@ def _view_recommendations() -> None:
             launch_display = f"{sys_prefix} {_DEFAULT_TRAILER}"
 
         table.add_row("Launch Options", launch_display or "[dim](none)[/]")
+
+        always_add = get_always_add().strip()
+        if always_add:
+            table.add_row("Personal add-on", f"[green]{always_add}[/]")
+
         table.add_row("Confidence", f"{rec.score_confidence:.0%} ({rec.total_reports_scored} reports)")
 
         if rec.launch_options:
@@ -553,6 +559,11 @@ def _apply_optimizations() -> None:
             proton_name = rec.proton_version.internal_name if rec.proton_version else None
             if sys_preferred_proton:
                 proton_name = sys_preferred_proton
+
+            # User's personal always-add options
+            always_add = get_always_add().strip()
+            if always_add:
+                launch_opts = f"{launch_opts.rstrip()} {always_add}".rstrip()
 
             to_apply.append((
                 game,

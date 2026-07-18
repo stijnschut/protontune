@@ -16,9 +16,10 @@ from protontune.utils import get_exceptions_path, ensure_config_dir
 
 # Default empty exceptions structure
 _DEFAULT_EXCEPTIONS: dict = {
-    "exclude": [],       # List of AppIDs to never modify
-    "force_options": {},  # AppID -> forced launch options string
-    "force_proton": {},   # AppID -> forced Proton version name
+    "exclude": [],          # List of AppIDs to never modify
+    "force_options": {},     # AppID -> forced launch options string
+    "force_proton": {},      # AppID -> forced Proton version name
+    "always_add": "",        # Personal launch options appended to every game
 }
 
 
@@ -104,7 +105,6 @@ def set_forced_options(app_id: str, options_string: str) -> bool:
 
 
 def set_forced_proton(app_id: str, proton_name: str) -> bool:
-    """Force a specific Proton version for an AppID."""
     data = load_exceptions()
     force_proton = data.setdefault("force_proton", {})
     if proton_name:
@@ -112,3 +112,8 @@ def set_forced_proton(app_id: str, proton_name: str) -> bool:
     else:
         force_proton.pop(app_id, None)
     return save_exceptions(data)
+
+
+def get_always_add() -> str:
+    data = load_exceptions()
+    return data.get("always_add", "") or ""
