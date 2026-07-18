@@ -117,3 +117,9 @@ def set_forced_proton(app_id: str, proton_name: str) -> bool:
 def get_always_add() -> str:
     data = load_exceptions()
     return data.get("always_add", "") or ""
+
+
+def set_always_add(options_string: str) -> bool:
+    data = load_exceptions()
+    data["always_add"] = options_string
+    return save_exceptions(data)

@@ -34,6 +34,7 @@ from protontune.exceptions import (
     load_exceptions,
     remove_exclusion,
     save_exceptions,
+    set_always_add,
     set_forced_options,
     set_forced_proton,
 )
@@ -881,7 +882,9 @@ def _manage_exceptions() -> None:
         excludes = exceptions.get("exclude", [])
         forced_opts = exceptions.get("force_options", {})
         forced_proton = exceptions.get("force_proton", {})
+        always_add = exceptions.get("always_add", "")
 
+        console.print(f"[bold]Personal always-add:[/] [green]{always_add or '(none)'}[/]")
         console.print(f"[bold]Excluded games:[/] {len(excludes)}")
         console.print(f"[bold]Forced launch options:[/] {len(forced_opts)}")
         console.print(f"[bold]Forced Proton versions:[/] {len(forced_proton)}")
@@ -908,44 +911,54 @@ def _manage_exceptions() -> None:
 
         # Submenu
         console.print("[bold]Options:[/]")
-        console.print("  [cyan]1[/] Add exclusion")
-        console.print("  [cyan]2[/] Remove exclusion")
-        console.print("  [cyan]3[/] Force launch options for an AppID")
-        console.print("  [cyan]4[/] Force Proton version for an AppID")
-        console.print("  [cyan]5[/] Clear forced options for an AppID")
+        console.print("  [cyan]1[/] Set personal always-add (applied to every game)")
+        console.print("  [cyan]2[/] Add exclusion")
+        console.print("  [cyan]3[/] Remove exclusion")
+        console.print("  [cyan]4[/] Force launch options for an AppID")
+        console.print("  [cyan]5[/] Force Proton version for an AppID")
+        console.print("  [cyan]6[/] Clear forced options for an AppID")
         console.print("  [cyan]0[/] Back to main menu")
         console.print()
 
         choice = Prompt.ask(
             "[bold]Select an option[/]",
-            choices=["0", "1", "2", "3", "4", "5"],
+            choices=["0", "1", "2", "3", "4", "5", "6"],
             default="0",
         )
 
         if choice == "0":
             break
         elif choice == "1":
+            current = get_always_add()
+            new_val = Prompt.ask(
+                "[bold]Launch options to always add[/]",
+                default=current or "",
+            )
+            if set_always_add(new_val.strip()):
+                _print_success(f"Always-add set to: {new_val.strip() or '(cleared)'}")
+            else:
+                _print_error("Failed to save")
+        elif choice == "2":
             app_id = Prompt.ask("[bold]Enter AppID to exclude[/]")
             if add_exclusion(app_id):
                 _print_success(f"Excluded {app_id}")
             else:
                 _print_error("Failed to add exclusion")
-        elif choice == "2":
+        elif choice == "3":
             app_id = Prompt.ask("[bold]Enter AppID to un-exclude[/]")
             if remove_exclusion(app_id):
                 _print_success(f"Removed exclusion for {app_id}")
             else:
                 _print_error("Failed to remove exclusion")
-        elif choice == "3":
+        elif choice == "4":
             app_id = Prompt.ask("[bold]Enter AppID[/]")
             opts = Prompt.ask("[bold]Launch options to force (enter raw string)[/]")
             if set_forced_options(app_id, opts):
                 _print_success(f"Forced options set for {app_id}")
             else:
                 _print_error("Failed to set forced options")
-        elif choice == "4":
+        elif choice == "5":
             app_id = Prompt.ask("[bold]Enter AppID[/]")
-            # List available Proton versions
             protons = scan_proton_versions()
             if protons:
                 console.print("\n[bold]Available Proton versions:[/]")
@@ -957,9 +970,8 @@ def _manage_exceptions() -> None:
                 _print_success(f"Forced Proton set for {app_id}")
             else:
                 _print_error("Failed to set forced Proton")
-        elif choice == "5":
+        elif choice == "6":
             app_id = Prompt.ask("[bold]Enter AppID to clear forced options for[/]")
-            # Clear both
             ok1 = set_forced_options(app_id, "")
             ok2 = set_forced_proton(app_id, "")
             if ok1 and ok2:
