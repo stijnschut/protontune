@@ -933,10 +933,8 @@ def _manage_exceptions() -> None:
             break
         elif choice == "1":
             current = get_always_add()
-            new_val = Prompt.ask(
-                "[bold]Always-add[/] (backspace all to clear)",
-                default=current or "",
-            )
+            console.print(f"[dim]Current: [green]{current or '(none)'}[/][/]")
+            new_val = Prompt.ask("[bold]Always-add[/] (type new value, empty = clear)")
             if set_always_add(new_val.strip()):
                 if new_val.strip():
                     _print_success(f"Always-add set to: {new_val.strip()}")
