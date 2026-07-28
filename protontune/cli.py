@@ -933,12 +933,14 @@ def _manage_exceptions() -> None:
             break
         elif choice == "1":
             current = get_always_add()
-            new_val = Prompt.ask(
-                "[bold]Launch options to always add[/]",
-                default=current or "",
-            )
+            if current:
+                console.print(f"[dim]Current: {current}[/]")
+            new_val = Prompt.ask("[bold]Enter always-add options (empty = none)[/]")
             if set_always_add(new_val.strip()):
-                _print_success(f"Always-add set to: {new_val.strip() or '(cleared)'}")
+                if new_val.strip():
+                    _print_success(f"Always-add set to: {new_val.strip()}")
+                else:
+                    _print_success("Always-add cleared")
             else:
                 _print_error("Failed to save")
         elif choice == "2":
