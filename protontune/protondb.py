@@ -90,7 +90,7 @@ def get_dump_info() -> Optional[dict]:
     if path.is_dir():
         info = {
             "path": str(path),
-            "modified": datetime.fromtimestamp(path.stat().st_mtime).isoformat(),
+            "modified": datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d"),
             "format": "directory (extracted reports)",
         }
         game_count = len(list(path.glob("*.json"))) if path.exists() else 0
@@ -99,7 +99,7 @@ def get_dump_info() -> Optional[dict]:
         info = {
             "path": str(path),
             "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
-            "modified": datetime.fromtimestamp(path.stat().st_mtime).isoformat(),
+            "modified": datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d"),
         }
     if path.suffix == ".gz":
         info["format"] = "tar.gz (archive — needs extraction)"
@@ -133,6 +133,46 @@ def get_dump_age_days() -> Optional[int]:
         return None
     age = datetime.now() - datetime.fromtimestamp(path.stat().st_mtime)
     return age.days
+
+
+def list_dump_files() -> list[Path]:
+    """List all data dump files in the user data directory.
+
+    Includes JSON, CSV, tar.gz, and .extracted.json manifest files.
+    """
+    result: list[Path] = []
+    if not _USER_DATA_DIR.exists():
+        return result
+
+    for pattern in ("reports_*.json", "*.tar.gz", "protondb_data*.csv",
+                    "protondb_data*.json"):
+        for f in sorted(_USER_DATA_DIR.glob(pattern)):
+            result.append(f)
+    return result
+
+
+def delete_dump_file(path: Path) -> bool:
+    """Delete a data dump file and its associated metadata.
+
+    Also removes .extracted.json if it references the deleted file.
+    """
+    try:
+        path.unlink(missing_ok=True)
+        # Clean up manifest if it references this file
+        manifest = _USER_DATA_DIR / ".extracted.json"
+        if manifest.exists():
+            import json
+            try:
+                data = json.loads(manifest.read_text())
+                files = data.get("files", [])
+                rel_name = path.name
+                if any(rel_name in f for f in files):
+                    manifest.unlink(missing_ok=True)
+            except (json.JSONDecodeError, OSError):
+                pass
+        return True
+    except OSError:
+        return False
 
 
 def load_reports_for_game(app_id: str) -> list[ProtonDBReport]:

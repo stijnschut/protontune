@@ -42,12 +42,14 @@ from protontune.hardware import detect_hardware, is_steam_running, system_defaul
 from protontune.models import GPUVendor, SteamGame
 from protontune.proton import scan_proton_versions
 from protontune.protondb import (
+    delete_dump_file,
     download_and_extract,
     find_dump_file,
     get_dump_age_days,
     get_dump_info,
     is_dump_stale,
     list_available_dumps,
+    list_dump_files,
     load_reports_for_game,
 )
 from protontune.scoring import _DEFAULT_TRAILER, score_recommendations
@@ -740,13 +742,14 @@ def _refresh_protondb_data() -> None:
         console.print("[bold]Options:[/]")
         console.print("  [cyan]1[/] Download latest data dump from GitHub (recommended)")
         console.print("  [cyan]2[/] List available dumps on GitHub")
-        console.print("  [cyan]3[/] Show instructions for manual download")
+        console.print("  [cyan]3[/] Manage downloaded data")
+        console.print("  [cyan]4[/] Show instructions for manual download")
         console.print("  [cyan]0[/] Back to main menu")
         console.print()
 
         choice = Prompt.ask(
             "[bold]Select an option[/]",
-            choices=["0", "1", "2", "3"],
+            choices=["0", "1", "2", "3", "4"],
             default="0",
         )
 
@@ -801,6 +804,20 @@ def _refresh_protondb_data() -> None:
                 new_info = get_dump_info()
                 if new_info:
                     _print_info(f"Games indexed: {new_info.get('games', 'unknown')}")
+
+                # Offer to delete old dump files
+                old_files = [f for f in list_dump_files()
+                             if f.name != new_info.get("path", "").split("/")[-1]]
+                if old_files:
+                    console.print()
+                    _print_info(f"Found {len(old_files)} older data file(s):")
+                    for f in old_files:
+                        size = f.stat().st_size / (1024 * 1024)
+                        console.print(f"  [dim]{f.name} ({size:.1f} MB)[/]")
+                    if Confirm.ask("[yellow]Delete older data file(s)?[/]", default=False):
+                        for f in old_files:
+                            if delete_dump_file(f):
+                                _print_success(f"Deleted {f.name}")
             else:
                 _print_error(
                     "Download or extraction failed. "
@@ -838,6 +855,66 @@ def _refresh_protondb_data() -> None:
             _wait_for_enter()
 
         elif choice == "3":
+            # Manage downloaded data
+            while True:
+                _print_header("Manage Downloaded Data")
+                files = list_dump_files()
+                current_dump = find_dump_file()
+                current_name = current_dump.name if current_dump else None
+
+                if not files:
+                    _print_info("No data files found.")
+                    _wait_for_enter()
+                    break
+
+                console.print(f"[bold]Local data files ({len(files)}):[/]")
+                console.print()
+                table = Table(box=box.SQUARE)
+                table.add_column("#", style="bold cyan", width=3)
+                table.add_column("File", style="bold")
+                table.add_column("Size", style="cyan")
+                table.add_column("Status")
+
+                for i, f in enumerate(files, 1):
+                    size = f.stat().st_size / (1024 * 1024)
+                    status = "[green]active[/]" if f.name == current_name else "[dim]inactive[/]"
+                    table.add_row(str(i), f.name, f"{size:.1f} MB", status)
+
+                console.print(table)
+                console.print()
+                console.print("  [cyan]1-9[/] Delete specific file")
+                console.print("  [cyan]a[/] Delete all inactive files")
+                console.print("  [cyan]0[/] Back")
+                console.print()
+
+                choice2 = Prompt.ask("[bold]Select[/]", default="0").strip().lower()
+
+                if choice2 == "0":
+                    break
+                elif choice2 == "a":
+                    inactive = [f for f in files if f.name != current_name]
+                    if not inactive:
+                        _print_info("No inactive files to delete.")
+                    elif Confirm.ask(f"Delete {len(inactive)} inactive file(s)?", default=False):
+                        for f in inactive:
+                            delete_dump_file(f)
+                        _print_success(f"Deleted {len(inactive)} file(s)")
+                else:
+                    try:
+                        idx = int(choice2) - 1
+                        if 0 <= idx < len(files):
+                            f = files[idx]
+                            if f.name == current_name:
+                                _print_warning("Cannot delete the active data file.")
+                            elif Confirm.ask(f"Delete {f.name}?", default=False):
+                                delete_dump_file(f)
+                                _print_success(f"Deleted {f.name}")
+                    except ValueError:
+                        pass
+
+                _wait_for_enter()
+
+        elif choice == "4":
             # Manual instructions
             console.print()
             console.print(
