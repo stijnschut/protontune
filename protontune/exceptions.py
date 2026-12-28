@@ -8,11 +8,10 @@ The tool never touches games listed under 'exclude' AppIDs.
 from __future__ import annotations
 
 import copy
-import os
-from pathlib import Path
 from typing import Optional
 
-from protontune.utils import get_exceptions_path, ensure_config_dir
+from protontune.settings import ConfigFileError, read_yaml_mapping
+from protontune.utils import atomic_write, ensure_config_dir, get_exceptions_path
 
 # Default empty exceptions structure
 _DEFAULT_EXCEPTIONS: dict = {
@@ -26,19 +25,37 @@ _DEFAULT_EXCEPTIONS: dict = {
 def load_exceptions() -> dict:
     """Load the per-game exceptions file, returning a default dict if absent."""
     path = get_exceptions_path()
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return copy.deepcopy(_DEFAULT_EXCEPTIONS)
 
-    import yaml
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-            # Ensure all keys exist, using deep copies to avoid mutable sharing
-            for key in _DEFAULT_EXCEPTIONS:
-                data.setdefault(key, copy.deepcopy(_DEFAULT_EXCEPTIONS[key]))
-            return data
-    except (yaml.YAMLError, OSError):
-        return copy.deepcopy(_DEFAULT_EXCEPTIONS)
+    data = read_yaml_mapping(path)
+    for key in _DEFAULT_EXCEPTIONS:
+        if key not in data:
+            data[key] = copy.deepcopy(_DEFAULT_EXCEPTIONS[key])
+        elif data[key] is None:
+            data[key] = copy.deepcopy(_DEFAULT_EXCEPTIONS[key])
+
+    exclude = data["exclude"]
+    if not isinstance(exclude, list) or any(
+        isinstance(x, bool) or not isinstance(x, (str, int)) for x in exclude
+    ):
+        raise ConfigFileError(f"Invalid exclude in {path}: expected a list of App IDs.")
+    data["exclude"] = [str(x) for x in exclude]
+
+    for key in ("force_options", "force_proton"):
+        mapping = data[key]
+        if not isinstance(mapping, dict) or any(
+            isinstance(k, bool) or not isinstance(k, (str, int)) or not isinstance(v, str)
+            for k, v in mapping.items()
+        ):
+            raise ConfigFileError(
+                f"Invalid {key} in {path}: expected App IDs mapped to text values."
+            )
+        data[key] = {str(k): v for k, v in mapping.items()}
+
+    if not isinstance(data["always_add"], str):
+        raise ConfigFileError(f"Invalid always_add in {path}: expected text.")
+    return data
 
 
 def save_exceptions(data: dict) -> bool:
@@ -47,9 +64,10 @@ def save_exceptions(data: dict) -> bool:
     path = get_exceptions_path()
 
     import yaml
+    if path.exists() or path.is_symlink():
+        load_exceptions()  # Refuse to overwrite a malformed existing file.
     try:
-        with path.open("w", encoding="utf-8") as f:
-            yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+        atomic_write(path, yaml.dump(data, default_flow_style=False, allow_unicode=True))
         return True
     except (yaml.YAMLError, OSError):
         return False

@@ -5,11 +5,45 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 
-from protontune.models import GPUVendor
+
+def atomic_write(path: Path, content: str | bytes) -> None:
+    """Replace a file atomically, preserving permissions and following symlinks."""
+    path = Path(path)
+    target = path.resolve() if path.is_symlink() else path
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    mode = None
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        pass
+
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        else:
+            # mkstemp creates private files; use the normal permissions for new files.
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(tmp, 0o666 & ~umask)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
 
 
 def find_executable(name: str) -> Optional[str]:
