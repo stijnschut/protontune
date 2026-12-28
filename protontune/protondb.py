@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import sqlite3
 import tarfile
 import tempfile
 from datetime import datetime
@@ -18,6 +19,13 @@ from pathlib import Path
 from typing import Optional
 
 from protontune.models import ProtonDBReport
+from protontune.report_index import (
+    PersistentIndex,
+    ReportIndexError,
+    metadata_for,
+    read_metadata,
+    write_index,
+)
 from protontune.utils import atomic_write, ensure_config_dir
 
 # Default data directory within the package
@@ -219,10 +227,18 @@ def delete_dump_file(path: Path) -> bool:
     try:
         path.unlink(missing_ok=True)
         clear_cache()
+        index_path = _index_path()
+        metadata = read_metadata(index_path) if index_path.is_file() else None
+        if metadata:
+            try:
+                indexed_source = json.loads(metadata).get("source")
+            except (ValueError, AttributeError):
+                indexed_source = None
+            if indexed_source == str(path.absolute()):
+                index_path.unlink(missing_ok=True)
         # Clean up manifest if it references this file
         manifest = _USER_DATA_DIR / ".extracted.json"
         if manifest.exists():
-            import json
             try:
                 data = json.loads(manifest.read_text())
                 if not isinstance(data, dict):
@@ -290,36 +306,82 @@ def load_reports_for_game(app_id: str) -> list[ProtonDBReport]:
         return reports
 
     if _cache and _cache[0] == source and _cache[1] == signature:
-        return _cache[2].get(app_id, [])
+        cached_index = _cache[2]
+        if isinstance(cached_index, PersistentIndex):
+            try:
+                return cached_index.load(app_id)
+            except ReportIndexError:
+                pass  # Rebuild a missing or damaged index.
+        else:
+            return cached_index.get(app_id, [])
 
     _cache = None  # Release the previous dump before loading another one.
-    index: dict[str, list[ProtonDBReport]] = {}
     suffix = dump_path.suffix.lower()
+    if suffix == ".gz":
+        return []
+
+    index_path = _index_path()
+    expected = metadata_for(source, signature)
+    if index_path.is_file():
+        persistent = PersistentIndex(index_path, expected)
+        try:
+            reports = persistent.load(app_id)
+            _cache = (source, signature, persistent)
+            return reports
+        except ReportIndexError:
+            pass
+
+    index: dict[str, list[ProtonDBReport]] = {}
     try:
-        if suffix == ".csv":
-            with dump_path.open("r", encoding="utf-8", errors="replace") as f:
-                for row in csv.DictReader(f):
-                    row_id = (row.get("app_id", "") or row.get("steam_id", "") or "").strip()
-                    report = _row_to_report(row)
-                    if report:
-                        index.setdefault(row_id, []).append(_compact(report))
-        elif suffix == ".json":
-            flat = dump_path.name.startswith("reports_")
-            for entry_id, entry in _iter_json_entries(dump_path, flat):
-                if flat:
-                    report = _parse_legacy_report(entry, entry_id)
-                else:
-                    report = _parse_json_report(entry, entry_id)
-                if report:
-                    index.setdefault(entry_id, []).append(_compact(report))
-        elif suffix == ".gz":
-            return []
+        write_index(index_path, expected, _iter_dump_reports(dump_path), source, signature)
+        persistent = PersistentIndex(index_path, expected)
+        reports = persistent.load(app_id)
+        _cache = (source, signature, persistent)
+        return reports
+    except (sqlite3.Error, ReportIndexError) as e:
+        print(f"Warning: failed to save ProtonDB index: {e}")
+    except OSError as e:
+        # A missing or unreadable source is reported by the fallback loader.
+        if dump_path.is_file():
+            print(f"Warning: failed to save ProtonDB index: {e}")
+    except (ValueError, csv.Error, AttributeError, TypeError) as e:
+        print(f"Warning: failed to read ProtonDB dump: {e}")
+        _cache = (source, signature, {})
+        return []
+
+    try:
+        for entry_id, report in _iter_dump_reports(dump_path):
+            index.setdefault(entry_id, []).append(report)
     except (OSError, ValueError, csv.Error, AttributeError, TypeError) as e:
         print(f"Warning: failed to read ProtonDB dump: {e}")
         index = {}
 
     _cache = (source, signature, index)
     return index.get(app_id, [])
+
+
+def _index_path() -> Path:
+    return _USER_DATA_DIR / ".protondb-index.sqlite3"
+
+
+def _iter_dump_reports(dump_path: Path):
+    suffix = dump_path.suffix.lower()
+    if suffix == ".csv":
+        with dump_path.open("r", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                row_id = (row.get("app_id", "") or row.get("steam_id", "") or "").strip()
+                report = _row_to_report(row)
+                if report:
+                    yield row_id, _compact(report)
+    elif suffix == ".json":
+        flat = dump_path.name.startswith("reports_")
+        for entry_id, entry in _iter_json_entries(dump_path, flat):
+            if flat:
+                report = _parse_legacy_report(entry, entry_id, compact=True)
+            else:
+                report = _parse_json_report(entry, entry_id)
+            if report:
+                yield entry_id, _compact(report)
 
 
 _cache = None
@@ -735,7 +797,9 @@ def _parse_json_report(entry: dict, app_id: str) -> Optional[ProtonDBReport]:
 
 
 
-def _parse_legacy_report(entry: dict, app_id: str) -> Optional[ProtonDBReport]:
+def _parse_legacy_report(
+    entry: dict, app_id: str, compact: bool = False
+) -> Optional[ProtonDBReport]:
     """Parse a report entry from the legacy flat JSON array format.
 
     Handles the structure:
@@ -788,7 +852,7 @@ def _parse_legacy_report(entry: dict, app_id: str) -> Optional[ProtonDBReport]:
         steam_id=app_id,
         reported_at=reported_at,
         author=responses.get("author", "anonymous"),
-        system_info=json.dumps(system_info) if system_info else None,
+        system_info=json.dumps(system_info) if system_info and not compact else None,
         gpu=system_info.get("gpu", "") or None,
         gpu_driver=system_info.get("gpuDriver", "") or None,
         os=system_info.get("os", "") or None,

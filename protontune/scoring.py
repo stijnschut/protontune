@@ -11,6 +11,12 @@ import re
 from datetime import datetime
 from typing import Optional
 
+from protontune.filtering import (
+    automatic_arg_allowed,
+    automatic_env_allowed,
+    is_shell_report,
+    renderer_argument,
+)
 from protontune.launch import (
     LaunchOptions,
     argument_units,
@@ -34,7 +40,8 @@ from protontune.utils import find_executable
 
 # Minimum frequency threshold: an option must appear in at least this
 # fraction of high-quality reports to be included.
-_MIN_FREQUENCY = 0.03  # 3%
+_MIN_FREQUENCY = 0.15  # 15%
+_MIN_OPTION_REPORTS = 2
 
 # Options that are merely cosmetic/monitoring, not game-fixing.
 # Filtered out even if they score highly.
@@ -235,16 +242,19 @@ def score_recommendations(
         weight = _weight(report, reference)
         total_weight += weight
         try:
-            parsed = parse_launch(
-                report.launch_options if isinstance(report.launch_options, str) else None,
-                report=True,
-            )
+            text = report.launch_options if isinstance(report.launch_options, str) else None
+            if text and is_shell_report(text):
+                continue
+            parsed = parse_launch(text, report=True)
         except ValueError:
             continue
 
         for key, raw_value in parsed.env.items():
             value = unquote(raw_value)
-            if gpu_allowed(key, raw_value, hardware):
+            if (
+                gpu_allowed(key, raw_value, hardware)
+                and automatic_env_allowed(key, value, hardware)
+            ):
                 count("env", key, value, weight)
 
         seen_wrappers: set[str] = set()
@@ -257,7 +267,10 @@ def score_recommendations(
         seen_args: set[str] = set()
         for unit in argument_units(parsed.args):
             arg = " ".join(unit)
-            flag = unit[0].split("=", 1)[0]
+            if not automatic_arg_allowed(arg, hardware):
+                continue
+            arg = arg.lower()
+            flag = arg.split("=", 1)[0]
             key = flag if flag.startswith(("-", "+")) else arg
             if key not in seen_args:
                 seen_args.add(key)
@@ -277,14 +290,21 @@ def score_recommendations(
             for value, (weighted, number) in values.items()
         ]
         best = max(candidates, key=lambda o: (o.score, o.source_report_count))
-        if best.score >= _MIN_FREQUENCY:
+        # Require support both in the weighted score and across all reports,
+        # so a handful of recent reports cannot dominate.
+        if (
+            best.score >= _MIN_FREQUENCY
+            and best.source_report_count >= _MIN_OPTION_REPORTS
+            and best.source_report_count / total >= _MIN_FREQUENCY / 2
+        ):
             scored.append(best)
 
-    # Filter noise before resolving conflicts so discarded options cannot
-    # eliminate a usable alternative.
     scored = [
         o for o in scored
-        if o.kind != "env" or (not _is_noise(o) and not _is_cosmetic(o))
+        if o.kind != "env" or (
+            (not _is_noise(o) or o.key.upper() in _DISPLAY_ENV)
+            and not _is_cosmetic(o)
+        )
     ]
     scored.sort(key=lambda o: o.score, reverse=True)
     scored = _resolve_conflicts(scored)
@@ -322,11 +342,8 @@ def _resolve_conflicts(options: list[ScoredOption]) -> list[ScoredOption]:
         [o for o in options if o.kind == "env" and o.key in group]
         for group in CONFLICT_GROUPS
     ]
-    renderer_args = {"-dx9", "-dx10", "-dx11", "-dx12", "-d3d9", "-d3d11",
-                     "-d3d12", "-vulkan", "-force-d3d11", "-force-d3d12",
-                     "-force-vulkan", "-opengl", "-force-glcore"}
     groups.append([
-        o for o in options if o.kind == "arg" and o.key.lower() in renderer_args
+        o for o in options if o.kind == "arg" and renderer_argument(o.key)
     ])
 
     for group_options in groups:
@@ -340,12 +357,15 @@ def _resolve_conflicts(options: list[ScoredOption]) -> list[ScoredOption]:
     return [option for option in options if id(option) not in removed]
 
 
+_DISPLAY_ENV = {"SDL_VIDEODRIVER", "SDL_VIDEO_DRIVER", "GDK_BACKEND"}
+
+
 def _is_noise(option: ScoredOption) -> bool:
-    return option.key in _NOISE_PREFIXES
+    return option.key.upper() in _NOISE_PREFIXES
 
 
 def _is_cosmetic(option: ScoredOption) -> bool:
-    return option.key in _COSMETIC_PREFIXES
+    return option.key.upper() in _COSMETIC_PREFIXES
 
 
 def _combine_launch_options(options: list[ScoredOption]) -> str:
@@ -434,7 +454,7 @@ def _recommend_proton(
 
 
 def _most_reported_proton(reports: list[ProtonDBReport]) -> Optional[str]:
-    """Choose the most supported specific version, then a generic variant."""
+    """Choose the Proton version or variant supported by the most reports."""
     good = [
         r for r in reports
         if r.rating and str(r.rating).lower() in ("platinum", "gold")
@@ -442,8 +462,7 @@ def _most_reported_proton(reports: list[ProtonDBReport]) -> Optional[str]:
     if not good:
         good = reports
     reference = _reference_date(reports)
-    specific: dict[str, float] = {}
-    generic: dict[str, float] = {}
+    counts: dict[str, float] = {}
 
     for report in good:
         variant = str(report.variant or "").strip().lower()
@@ -452,16 +471,25 @@ def _most_reported_proton(reports: list[ProtonDBReport]) -> Optional[str]:
         weight = _weight(report, reference)
         value = report.proton_build or report.proton_version
         normalized = _normalize_proton(str(value)) if value else None
-        if normalized:
-            if variant == "experimental" and normalized != "Proton Experimental":
-                normalized = "Proton Experimental"
-            specific[normalized] = specific.get(normalized, 0.0) + weight
-        elif variant == "experimental":
-            generic["Proton Experimental"] = generic.get("Proton Experimental", 0.0) + weight
-        elif variant == "ge":
-            generic["__ge__"] = generic.get("__ge__", 0.0) + weight
+        lower = (normalized or "").lower()
 
-    counts = specific or generic
+        choice: Optional[str] = None
+        if variant == "experimental" or normalized == "Proton Experimental":
+            choice = "Proton Experimental"
+        elif variant == "ge" or re.search(r"(?:^|[-_ ])ge(?:$|[-_ ])", lower):
+            # Individual GE builds are released frequently; combine their support.
+            choice = "__ge__"
+        elif normalized:
+            choice = normalized
+        elif variant == "official" or str(value or "").strip().lower() == "default":
+            choice = "__official__"
+        elif variant == "hotfix":
+            choice = "Proton Hotfix"
+
+        if choice:
+            counts[choice] = counts.get(choice, 0.0) + weight
+
     if not counts:
         return None
-    return max(counts, key=counts.get)
+    best = max(counts, key=counts.get)
+    return None if best == "__official__" else best

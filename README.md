@@ -21,7 +21,7 @@ with automatic backups and explicit user confirmation before every change.
   (https://github.com/bdefore/protondb-data) (ODbL-licensed) to score and
   recommend launch options per game. Downloaded and extracted automatically
   from GitHub when you choose to download it — no API keys or live endpoints needed.
-- **Frequency-based scoring** — only launch options used by ≥3% of
+- **Frequency-based scoring** — only launch options used by ≥15% of
   community reports are recommended. Noisy or hardware-specific options
   (GPU model names, driver paths, audio server choices, etc.) are
   automatically filtered out. `gamemoderun` is added only when it is installed.
@@ -112,6 +112,11 @@ This launches the interactive menu:
    whether to merge or replace launch options, review the diff, and confirm
    twice. A backup is created automatically first.
 
+> The first recommendation lookup in a flat ProtonDB dump creates a local
+> per-game index at `~/.config/steam-proton-optimizer/data/.protondb-index.sqlite3`.
+> Later sessions reuse this index. ProtonTune rebuilds it automatically when
+> the selected dump changes.
+
 > **⚠️ Steam must be fully closed before applying changes.**
 > ProtonTune checks for running Steam processes and will refuse to write if
 > Steam is detected. It checks again immediately before writing and refuses
@@ -180,7 +185,7 @@ ProtonDB Data Dump (local)
                         │  Scoring        │
                         │  Engine         │
                         │  (frequency     │
-                        │   ≥ 3%)         │
+                        │   ≥ 15%)        │
                         └────────┬─────────┘
                                  │
                                  ▼
@@ -207,18 +212,28 @@ score(option) = weighted count(option) / total weight of reports
 Reports lose weight with age, halving every year relative to the newest
 report for that game. If no reports have dates, all reports count equally.
 
-- Only options with **≥3% frequency** are included in the recommendation.
-  Each environment variable receives only its highest-scoring value.
-- Recommendations retain game arguments and quoted values. Automatic
-  recommendations include installed compatibility wrappers such as `steam-run`.
-  Personal wrappers for recording, overlays, display settings, or tuning
-  (for example `obs-gamecapture`, `mangohud`, and `gamescope`) are not added
-  automatically. Existing wrappers are preserved when merging, and you can
-  still add personal wrappers through `always_add` or forced launch options.
+- An option must have a weighted frequency of at least **15%**, appear in at
+  least two successful reports, and appear in at least 7.5% of those reports
+  without weighting. Each environment variable receives only its
+  highest-scoring value.
+- Automatic recommendations are limited to compatibility settings, such as
+  renderer choices and Proton synchronization fixes. Personal preferences
+  (including skipping intros or launchers), mod-specific settings, and
+  Steam Deck-specific settings are excluded. If most reports show that a game
+  works without launch options, ProtonTune still recommends a Proton version
+  and leaves the launch options unchanged.
+- Wayland and X11 settings are recommended only when they match the detected
+  display session. HDR settings come only from HDR detection.
+- Automatic recommendations include installed compatibility wrappers such as
+  `steam-run`. Personal wrappers for recording, overlays, display settings, or
+  tuning (for example `obs-gamecapture`, `mangohud`, and `gamescope`) are not
+  added automatically. Existing options are preserved when merging, and you
+  can still add any option through `always_add` or forced launch options.
 - Vendor-specific options are recommended only for the matching GPU vendor.
-- Proton selection prefers specific versions reported on ProtonDB. If none
-  are reported, it uses reported variants such as Experimental or GE, then
-  falls back to the newest installed official Proton. On CachyOS, an installed
+- Proton selection compares specific versions with the reported variants,
+  including the default official Proton, Experimental, and GE. When the
+  default official Proton has the most support, ProtonTune uses the newest
+  installed official Proton. On CachyOS, an installed
   CachyOS Proton is preferred unless you force another version.
 - Hardware-specific noise (GPU model names, driver paths, audio servers,
   keyboard layouts, etc.) is automatically filtered out.

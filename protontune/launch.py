@@ -175,10 +175,22 @@ def parse_launch(text: Optional[str], report: bool = False) -> LaunchOptions:
 
 
 RENDERER_ARGS = {
-    "-dx9", "-dx10", "-dx11", "-dx12", "-d3d9", "-d3d11", "-d3d12",
-    "-vulkan", "-force-d3d11", "-force-d3d12", "-force-vulkan",
-    "-opengl", "-force-glcore",
+    "-dx8", "-dx9", "-dx10", "-dx11", "-dx12",
+    "-d3d8", "-d3d9", "-d3d10", "-d3d11", "-d3d12",
+    "-vulkan", "-force-d3d9", "-force-d3d11", "-force-d3d12", "-force-vulkan",
+    "-opengl", "-force-glcore", "-force-opengl", "-force-gl", "-forcevulkan",
+    "-use-d3d11", "-use-d3d12", "-use-dx11", "-use-dx12", "-use-vulkan",
+    "-directx11", "-directx12",
 }
+
+
+def _is_renderer(flag: str) -> bool:
+    flag = flag.lower()
+    if flag.startswith("--"):
+        flag = flag[1:]
+    return flag in RENDERER_ARGS or flag in (
+        "/gldevice:vulkan", "/gldevice:opengl", "/gldevice:d3d11"
+    )
 
 
 def argument_units(args: list[str]) -> list[list[str]]:
@@ -232,7 +244,21 @@ def merge_launch_options(
     current = parse_launch(existing)
     new = parse_launch(proposed)
 
+    related_groups = (
+        {"PROTON_ENABLE_WAYLAND", "PROTON_USE_WAYLAND", "SDL_VIDEODRIVER",
+         "SDL_VIDEO_DRIVER", "GDK_BACKEND"},
+        {"PROTON_ENABLE_HDR", "DXVK_HDR", "ENABLE_HDR_WSI", "PROTON_ENABLED_HDR"},
+        {"PROTON_USE_WINED3D", "DXVK_ASYNC", "PROTON_USE_DXVK"},
+        {"PROTON_USE_NTSYNC", "PROTON_ENABLE_NTSYNC", "PROTON_NO_NTSYNC"},
+    )
+    original_keys = set(current.env)
     for key, value in new.env.items():
+        if not prefer_proposed and key not in original_keys:
+            if any(
+                key in group and any(existing_key in group for existing_key in original_keys)
+                for group in related_groups
+            ):
+                continue
         if key not in current.env or prefer_proposed:
             current.env[key] = value
 
@@ -259,7 +285,7 @@ def merge_launch_options(
         if flag.startswith(("-", "+")):
             for i, old in enumerate(current_units):
                 old_flag = old[0].split("=", 1)[0]
-                if old_flag.lower() in RENDERER_ARGS and flag.lower() in RENDERER_ARGS:
+                if _is_renderer(old_flag) and _is_renderer(flag):
                     conflict = i
                     break
                 if old_flag == flag and (

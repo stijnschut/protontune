@@ -514,7 +514,10 @@ def _view_recommendations() -> None:
         if rec.preserve_launch_options:
             table.add_row("Launch Options", "[dim]Keep current launch options[/]")
         else:
-            table.add_row("Launch Options", Text(rec.combined_launch_string or "(none)"))
+            table.add_row(
+                "Launch Options",
+                Text(rec.combined_launch_string or "(no additional launch options recommended)"),
+            )
 
         if rec.forced:
             table.add_row("Source", "Forced (user exception)")

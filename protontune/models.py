@@ -22,6 +22,7 @@ class HardwareProfile:
     gpu_vendor: GPUVendor
     gpu_model: Optional[str] = None
     gpu_model_clean: Optional[str] = None  # Normalised for matching
+    display_session: Optional[str] = None
 
 
 @dataclass

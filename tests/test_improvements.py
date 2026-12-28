@@ -114,16 +114,18 @@ def test_sandboxed_steam_configuration(steam_env, installation):
     assert config.read_proton_version("1245620", root / "config/config.vdf") == "proton_9"
 
 
-@pytest.mark.parametrize("vendor, expected, excluded", [
-    (GPUVendor.AMD, {"RADV_TEST=1"}, {"PROTON_ENABLE_NVAPI=1", "INTEL_TEST=1"}),
-    (GPUVendor.INTEL, {"INTEL_TEST=1"}, {"PROTON_ENABLE_NVAPI=1", "RADV_TEST=1"}),
-    (GPUVendor.NVIDIA, {"PROTON_ENABLE_NVAPI=1"}, {"RADV_TEST=1", "INTEL_TEST=1"}),
-])
-def test_gpu_specific_recommendations(vendor, expected, excluded):
-    rec = score([report("PROTON_ENABLE_NVAPI=1 RADV_TEST=1 INTEL_TEST=1 %command%")], vendor)
-    tokens = set(rec.combined_launch_string.split())
-    assert expected <= tokens
-    assert not excluded & tokens
+@pytest.mark.parametrize("vendor", [GPUVendor.AMD, GPUVendor.INTEL, GPUVendor.NVIDIA])
+def test_gpu_specific_recommendations(vendor):
+    reports = [
+        report("PROTON_ENABLE_NVAPI=1 %command% --disable-amd-stutter-workaround")
+        for _ in range(2)
+    ]
+    tokens = set(score(reports, vendor).combined_launch_string.split())
+    assert ("PROTON_ENABLE_NVAPI=1" in tokens) == (vendor == GPUVendor.NVIDIA)
+    assert ("--disable-amd-stutter-workaround" in tokens) == (vendor == GPUVendor.AMD)
+    hardware = HardwareProfile(vendor)
+    assert scoring.gpu_allowed("RADV_TEST", "1", hardware) == (vendor == GPUVendor.AMD)
+    assert scoring.gpu_allowed("INTEL_TEST", "1", hardware) == (vendor == GPUVendor.INTEL)
 
 
 def test_dump_is_loaded_once_and_invalidated(steam_env, monkeypatch):
@@ -180,16 +182,22 @@ def test_report_arguments_wrappers_and_unique_variables(monkeypatch):
         lambda name: "/usr/bin/steam-run" if name == "steam-run" else None,
     )
     reports = [
-        report('A=1 WINEDLLOVERRIDES="d3d11=n,b; dxgi=n" steam-run %command% -dx12'),
-        report('A=1 WINEDLLOVERRIDES="d3d11=n,b; dxgi=n" steam-run %command% -dx12'),
-        report("A=2 %command%"),
+        report(
+            'PROTON_NO_ESYNC=1 WINEDLLOVERRIDES="d3d11=n,b; d3dcompiler_47=n" '
+            'steam-run %command% -dx12'
+        ),
+        report(
+            'PROTON_NO_ESYNC=1 WINEDLLOVERRIDES="d3d11=n,b; d3dcompiler_47=n" '
+            'steam-run %command% -dx12'
+        ),
+        report("PROTON_NO_ESYNC=0 %command%"),
     ]
     rec = score(reports)
     parsed = parse_launch(rec.combined_launch_string)
-    assert parsed.env["A"] == "1"
+    assert parsed.env["PROTON_NO_ESYNC"] == "1"
     assert parsed.wrappers == ["steam-run"]
     assert parsed.args == ["-dx12"]
-    assert 'WINEDLLOVERRIDES="d3d11=n,b; dxgi=n"' in rec.combined_launch_string
+    assert 'WINEDLLOVERRIDES="d3d11=n,b; d3dcompiler_47=n"' in rec.combined_launch_string
 
 
 def test_proton_variants_and_recency():
@@ -200,6 +208,10 @@ def test_proton_variants_and_recency():
     ]
     reports = [report(variant="official") for _ in range(5)]
     reports.append(report(variant="older", proton_version="8.0-5"))
+    assert score(reports, versions=versions).proton_version.internal_name == "proton_9"
+
+    reports = [report(variant="official")]
+    reports += [report(variant="older", proton_version="8.0-5") for _ in range(5)]
     assert score(reports, versions=versions).proton_version.internal_name == "proton_8"
 
     experimental = [report(variant="experimental"), report()]
@@ -401,6 +413,7 @@ def test_personal_wrappers_are_not_recommended_but_existing_ones_remain(monkeypa
     monkeypatch.setattr(scoring, "find_executable", lambda name: None)
     rec = score([
         report("obs-gamecapture mangohud gamescope -f -- taskset -c 0-3 %command% -dx12")
+        for _ in range(2)
     ])
     assert parse_launch(rec.combined_launch_string).wrappers == []
     assert "-dx12" in rec.combined_launch_string

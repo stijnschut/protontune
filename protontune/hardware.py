@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from protontune.filtering import detect_display_session
 from protontune.models import GPUVendor, HardwareProfile
 from protontune.utils import clean_gpu_model, run_cmd
 
@@ -25,6 +26,7 @@ def detect_hardware() -> HardwareProfile:
         gpu_vendor=gpu_vendor,
         gpu_model=gpu_model,
         gpu_model_clean=gpu_model_clean,
+        display_session=detect_display_session(),
     )
 
 
