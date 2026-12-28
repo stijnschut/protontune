@@ -149,9 +149,10 @@ or the installed game files.
 
 Backups record the original path of every file. Restoring first saves the
 current state as another backup, then restores all files to those paths.
-Backups created by earlier versions do not contain original paths; ProtonTune
-does not restore them automatically, but their files can be copied manually
-from `~/.config/steam-proton-optimizer/backups/`.
+Backups created by earlier versions do not contain original paths. ProtonTune
+restores these backups automatically when their destination is unambiguous,
+such as a single native Steam installation and account. If the destination is
+ambiguous, the restore menu asks you to choose a destination for each file.
 
 ## How It Works
 
@@ -208,7 +209,12 @@ report for that game. If no reports have dates, all reports count equally.
 
 - Only options with **≥3% frequency** are included in the recommendation.
   Each environment variable receives only its highest-scoring value.
-- Recommendations retain game arguments, wrapper commands, and quoted values.
+- Recommendations retain game arguments and quoted values. Automatic
+  recommendations include installed compatibility wrappers such as `steam-run`.
+  Personal wrappers for recording, overlays, display settings, or tuning
+  (for example `obs-gamecapture`, `mangohud`, and `gamescope`) are not added
+  automatically. Existing wrappers are preserved when merging, and you can
+  still add personal wrappers through `always_add` or forced launch options.
 - Vendor-specific options are recommended only for the matching GPU vendor.
 - Proton selection prefers specific versions reported on ProtonDB. If none
   are reported, it uses reported variants such as Experimental or GE, then

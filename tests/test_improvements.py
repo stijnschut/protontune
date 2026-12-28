@@ -174,16 +174,20 @@ def test_newest_dump_is_selected(steam_env):
     assert "size_mb" in info
 
 
-def test_report_arguments_wrappers_and_unique_variables():
+def test_report_arguments_wrappers_and_unique_variables(monkeypatch):
+    monkeypatch.setattr(
+        scoring, "find_executable",
+        lambda name: "/usr/bin/steam-run" if name == "steam-run" else None,
+    )
     reports = [
-        report('A=1 WINEDLLOVERRIDES="d3d11=n,b; dxgi=n" gamescope -f -- %command% -dx12'),
-        report('A=1 WINEDLLOVERRIDES="d3d11=n,b; dxgi=n" gamescope -f -- %command% -dx12'),
+        report('A=1 WINEDLLOVERRIDES="d3d11=n,b; dxgi=n" steam-run %command% -dx12'),
+        report('A=1 WINEDLLOVERRIDES="d3d11=n,b; dxgi=n" steam-run %command% -dx12'),
         report("A=2 %command%"),
     ]
     rec = score(reports)
     parsed = parse_launch(rec.combined_launch_string)
     assert parsed.env["A"] == "1"
-    assert parsed.wrappers == ["gamescope -f --"]
+    assert parsed.wrappers == ["steam-run"]
     assert parsed.args == ["-dx12"]
     assert 'WINEDLLOVERRIDES="d3d11=n,b; dxgi=n"' in rec.combined_launch_string
 
@@ -391,3 +395,74 @@ def test_download_and_safe_extraction(steam_env, tmp_path):
 
     assert not protondb.download_and_extract((tmp_path / "missing.tar.gz").as_uri())
     assert protondb.last_download_error
+
+
+def test_personal_wrappers_are_not_recommended_but_existing_ones_remain(monkeypatch):
+    monkeypatch.setattr(scoring, "find_executable", lambda name: None)
+    rec = score([
+        report("obs-gamecapture mangohud gamescope -f -- taskset -c 0-3 %command% -dx12")
+    ])
+    assert parse_launch(rec.combined_launch_string).wrappers == []
+    assert "-dx12" in rec.combined_launch_string
+
+    existing = "obs-gamecapture mangohud %command% -novid"
+    merged = merge_launch_options(existing, rec.combined_launch_string)
+    assert parse_launch(merged).wrappers == ["obs-gamecapture", "mangohud"]
+
+
+def make_legacy_backup(duplicate=False):
+    from protontune.utils import get_backup_dir
+
+    backup = config.create_backup("legacy")
+    directory = get_backup_dir() / backup
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    del manifest["files"]
+    del manifest["version"]
+    if duplicate:
+        shutil.copy2(directory / "localconfig.vdf", directory / "localconfig_1.vdf")
+        manifest["files_backed_up"] += 1
+    manifest_path.write_text(json.dumps(manifest))
+    return backup, directory
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_restore_unambiguous_legacy_backup(steam_env, duplicate):
+    backup, _ = make_legacy_backup(duplicate)
+    original = steam_env["local"].read_bytes()
+    assert config.write_launch_options("1245620", "CHANGED=1 %command%", steam_env["local"])
+
+    assert config.restore_backup(backup)
+    assert steam_env["local"].read_bytes() == original
+    assert any(b["summary"].startswith("Before restoring") for b in config.list_backups())
+
+
+def test_ambiguous_legacy_backup_requires_user_mapping(steam_env, monkeypatch):
+    second = steam_env["root"] / "userdata/222/config/localconfig.vdf"
+    second.parent.mkdir(parents=True)
+    shutil.copy2(steam_env["local"], second)
+    assert config.write_launch_options("1245620", "SECOND=1 %command%", second)
+
+    backup, directory = make_legacy_backup()
+    saved = {
+        p.name: p.read_bytes()
+        for p in directory.glob("localconfig*.vdf")
+    }
+    first_original = steam_env["local"].read_bytes()
+    second_original = second.read_bytes()
+    assert config.write_launch_options("1245620", "CHANGED=1 %command%", steam_env["local"])
+    assert config.write_launch_options("1245620", "CHANGED=2 %command%", second)
+
+    assert not config.restore_backup(backup)
+    assert config.read_launch_options("1245620", steam_env["local"]) == "CHANGED=1 %command%"
+
+    # The restore menu lets the user identify each destination.
+    monkeypatch.setattr(cli.IntPrompt, "ask", lambda *a, **kw: 1)
+    monkeypatch.setattr(cli.Confirm, "ask", lambda *a, **kw: True)
+    monkeypatch.setattr(cli, "_wait_for_enter", lambda: None)
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *a, **kw: "1")
+    cli._restore_backup()
+
+    assert len(saved) == 2
+    assert steam_env["local"].read_bytes() == first_original
+    assert second.read_bytes() == second_original

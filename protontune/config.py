@@ -224,8 +224,102 @@ def list_backups() -> list[dict]:
     return sorted(backups, key=sort_key, reverse=True)
 
 
-def restore_backup(timestamp: str) -> bool:
-    """Restore every file in a backup to its recorded original path."""
+def _is_legacy_manifest(manifest: dict) -> bool:
+    return "files" not in manifest and "version" not in manifest
+
+
+def legacy_backup_details(timestamp: str) -> Optional[dict]:
+    """Describe a legacy backup and determine destinations that are unambiguous."""
+    import re
+
+    import vdf
+
+    if not timestamp or Path(timestamp).name != timestamp or timestamp in (".", ".."):
+        raise ValueError("Invalid backup name.")
+    backup_dir = get_backup_dir() / timestamp
+    manifest = json.loads((backup_dir / "manifest.json").read_text())
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid backup manifest.")
+    if not _is_legacy_manifest(manifest):
+        return None
+
+    native = {
+        (Path.home() / ".steam" / "steam").resolve(),
+        (Path.home() / ".local" / "share" / "Steam").resolve(),
+    }
+    native_roots = [r for r in find_steam_roots() if r.resolve() in native]
+    all_configs = _unique([
+        r / "config" / "config.vdf"
+        for r in find_steam_roots()
+        if (r / "config" / "config.vdf").is_file()
+    ])
+    all_locals = get_all_localconfig_paths()
+    native_configs = _unique([
+        r / "config" / "config.vdf"
+        for r in native_roots
+        if (r / "config" / "config.vdf").is_file()
+    ])
+    native_locals = [
+        p for p in all_locals if root_for_localconfig(p).resolve() in native
+    ]
+
+    entries = []
+    for path in sorted(backup_dir.iterdir()):
+        if path.name == "config.vdf":
+            kind = "config"
+        elif re.fullmatch(r"localconfig(?:_[1-9]\d*)?\.vdf", path.name):
+            kind = "local"
+        else:
+            continue
+        content = path.read_bytes()
+        try:
+            parsed = vdf.loads(content.decode("utf-8"))
+        except (UnicodeError, SyntaxError, ValueError) as e:
+            raise ValueError(f"Invalid legacy backup file {path.name}: {e}") from e
+        expected = "InstallConfigStore" if kind == "config" else "UserLocalConfigStore"
+        if not isinstance(parsed, dict) or not any(
+            str(k).lower() == expected.lower() for k in parsed
+        ):
+            raise ValueError(f"Invalid legacy backup file {path.name}: missing {expected}.")
+        entries.append({
+            "backup": path.name,
+            "kind": kind,
+            "content": content,
+            "candidates": all_configs if kind == "config" else all_locals,
+            "target": None,
+        })
+
+    if not entries or manifest.get("files_backed_up") != len(entries):
+        raise ValueError("Legacy backup files do not match its manifest.")
+
+    configs = [e for e in entries if e["kind"] == "config"]
+    locals_ = [e for e in entries if e["kind"] == "local"]
+    if configs and len(native_configs) == 1:
+        configs[0]["target"] = native_configs[0]
+
+    if locals_ and len(native_locals) == 1:
+        # Older versions saved the same account twice through Steam symlinks.
+        if all(e["content"] == locals_[0]["content"] for e in locals_):
+            locals_[0]["target"] = native_locals[0]
+            entries = [e for e in entries if e["kind"] != "local" or e is locals_[0]]
+    elif locals_ and len(native_locals) > 1:
+        # An identical current file identifies an account only if the match is unique.
+        for entry in entries:
+            if entry["kind"] != "local":
+                continue
+            matches = [
+                p for p in native_locals
+                if p.is_file() and p.read_bytes() == entry["content"]
+            ]
+            same_saved = [e for e in locals_ if e["content"] == entry["content"]]
+            if len(matches) == 1 and len(same_saved) == 1:
+                entry["target"] = matches[0]
+
+    return {"entries": entries}
+
+
+def restore_backup(timestamp: str, legacy_mapping: Optional[dict[str, Path]] = None) -> bool:
+    """Restore every file in a backup to its recorded or safely determined path."""
     global last_error
     last_error = None
     written: list[tuple[Path, Optional[bytes]]] = []
@@ -236,14 +330,37 @@ def restore_backup(timestamp: str) -> bool:
         manifest = json.loads((backup_dir / "manifest.json").read_text())
         if not isinstance(manifest, dict):
             raise ValueError("Invalid backup manifest.")
-        files = manifest.get("files")
-        if not isinstance(files, list) or not files:
-            raise ValueError(
-                f"Backup {timestamp} does not record original file paths. "
-                f"Its files remain in {backup_dir} and can be copied manually."
-            )
-        if manifest.get("files_backed_up") != len(files):
-            raise ValueError("Backup manifest file count does not match its contents.")
+        if _is_legacy_manifest(manifest):
+            details = legacy_backup_details(timestamp)
+            assert details is not None
+            files = []
+            for entry in details["entries"]:
+                name = entry["backup"]
+                target = entry["target"]
+                if legacy_mapping is not None and name in legacy_mapping:
+                    chosen = Path(legacy_mapping[name])
+                    if chosen.resolve() not in {p.resolve() for p in entry["candidates"]}:
+                        raise ValueError(f"Invalid restore destination for {name}: {chosen}")
+                    target = chosen
+                if target is None:
+                    raise ValueError(
+                        f"Cannot uniquely determine the original location of legacy backup "
+                        f"file {name}. Select its destination in the restore menu."
+                    )
+                files.append({
+                    "backup": name,
+                    "original": str(target.absolute()),
+                    "existed": True,
+                })
+        else:
+            files = manifest.get("files")
+            if not isinstance(files, list) or not files:
+                raise ValueError("Invalid backup manifest: no files recorded.")
+            if manifest.get("files_backed_up") != len(files):
+                raise ValueError("Backup manifest file count does not match its contents.")
+
+        if not files:
+            raise ValueError("Backup contains no files.")
 
         plan: list[tuple[Path, Optional[bytes]]] = []
         seen: set[Path] = set()

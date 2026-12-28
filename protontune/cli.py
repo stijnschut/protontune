@@ -768,6 +768,47 @@ def _restore_backup() -> None:
         return
 
     selected = backups[choice - 1]["timestamp"]
+    legacy_mapping: dict[str, Path] = {}
+
+    try:
+        legacy = steam_config.legacy_backup_details(selected)
+    except (OSError, ValueError) as e:
+        _print_error(f"Cannot restore backup {selected}. {e}")
+        _wait_for_enter()
+        return
+
+    if legacy is not None:
+        _print_info("This backup was created by an earlier version of ProtonTune.")
+        used: set[Path] = {
+            e["target"].resolve() for e in legacy["entries"] if e["target"] is not None
+        }
+        for entry in legacy["entries"]:
+            name = entry["backup"]
+            target = entry["target"]
+            if target is None:
+                available = [
+                    p for p in entry["candidates"] if p.resolve() not in used
+                ]
+                if not available:
+                    _print_error(f"No restore destination is available for {name}.")
+                    _wait_for_enter()
+                    return
+                console.print(Text(f"Choose where to restore {name}:", style="bold"))
+                for i, path in enumerate(available, 1):
+                    console.print(Text(f"  {i}. {path}"))
+                answer = Prompt.ask(
+                    "[bold]Destination (0 to cancel)[/]",
+                    choices=[str(i) for i in range(len(available) + 1)],
+                    default="0",
+                )
+                if answer == "0":
+                    _print_info("Restore cancelled.")
+                    _wait_for_enter()
+                    return
+                target = available[int(answer) - 1]
+                used.add(target.resolve())
+            legacy_mapping[name] = target
+            console.print(Text(f"  {name} -> {target}"))
 
     if not Confirm.ask(
         f"[bold red]Restore backup from {selected}? This will overwrite "
@@ -779,7 +820,10 @@ def _restore_backup() -> None:
         return
 
     with console.status("[bold green]Restoring..."):
-        ok = restore_backup(selected)
+        if legacy is not None:
+            ok = restore_backup(selected, legacy_mapping=legacy_mapping)
+        else:
+            ok = restore_backup(selected)
 
     if ok:
         _print_success(f"Backup {selected} restored successfully.")

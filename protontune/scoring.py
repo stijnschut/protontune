@@ -184,13 +184,14 @@ def gpu_allowed(key: str, value: str, hardware: HardwareProfile) -> bool:
     return required is None or hardware.gpu_vendor == required
 
 
+# Only recommend installed wrappers that provide a general compatibility runtime.
+# Personal recording, overlay, display, and tuning wrappers remain user choices.
+_AUTOMATIC_WRAPPERS = {"steam-run", "steam-runtime"}
+
+
 def _wrapper_allowed(wrapper: str, hardware: HardwareProfile) -> bool:
     name = wrapper_name(tokenize(wrapper)[0])
-    if name in ("prime-run", "nvidia-offload", "optirun", "primusrun"):
-        return hardware.gpu_vendor == GPUVendor.NVIDIA
-    if name == "gamemoderun":
-        return bool(find_executable("gamemoderun"))
-    return True
+    return name in _AUTOMATIC_WRAPPERS and bool(find_executable(name))
 
 
 def quote_value(value: str) -> str:
@@ -249,8 +250,6 @@ def score_recommendations(
         seen_wrappers: set[str] = set()
         for wrapper in parsed.wrappers:
             name = wrapper_name(tokenize(wrapper)[0])
-            if name == "gamemoderun":
-                continue
             if name not in seen_wrappers and _wrapper_allowed(wrapper, hardware):
                 seen_wrappers.add(name)
                 count("wrapper", name, wrapper, weight)
