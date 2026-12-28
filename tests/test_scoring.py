@@ -2,12 +2,12 @@
 
 from datetime import datetime
 
+import pytest
+
 from protontune.models import (
-    CONFLICT_GROUPS,
     GPUVendor,
     HardwareProfile,
     ProtonDBReport,
-    ProtonVersion,
     ScoredOption,
     SteamGame,
 )
@@ -53,6 +53,13 @@ class TestResolveConflicts:
         ]
         resolved = _resolve_conflicts(options)
         assert len(resolved) == 1
+
+
+@pytest.fixture(autouse=True)
+def installed_gamemode(monkeypatch):
+    from protontune import scoring
+
+    monkeypatch.setattr(scoring, "find_executable", lambda name: "/usr/bin/gamemoderun")
 
 
 class TestCombineLaunchOptions:

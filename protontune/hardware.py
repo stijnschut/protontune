@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Optional
 
+from protontune.filtering import detect_display_session
 from protontune.models import GPUVendor, HardwareProfile
 from protontune.utils import clean_gpu_model, run_cmd
 
@@ -26,6 +26,7 @@ def detect_hardware() -> HardwareProfile:
         gpu_vendor=gpu_vendor,
         gpu_model=gpu_model,
         gpu_model_clean=gpu_model_clean,
+        display_session=detect_display_session(),
     )
 
 
@@ -39,16 +40,27 @@ def _detect_gpu_vendor() -> GPUVendor:
     if nvidia_smi and not nvidia_smi.lower().startswith("nvidia-smi has failed") and "nvidia" in nvidia_smi.lower():
         return GPUVendor.NVIDIA
 
-    # Check via lspci
+    # Check via lspci, considering only display controllers.
     lspci_out = run_cmd(["lspci"])
     if lspci_out:
-        lower = lspci_out.lower()
-        if "nvidia" in lower or "nouveau" in lower:
-            return GPUVendor.NVIDIA
-        if "amd" in lower or "advanced micro devices" in lower or "radeon" in lower:
-            return GPUVendor.AMD
-        if "intel" in lower and ("graphics" in lower or "gpu" in lower):
-            return GPUVendor.INTEL
+        detected: list[GPUVendor] = []
+        for line in lspci_out.splitlines():
+            lower = line.lower()
+            if not any(kind in lower for kind in (
+                "vga compatible", "3d controller", "display controller"
+            )):
+                continue
+            if "nvidia" in lower or "nouveau" in lower:
+                detected.append(GPUVendor.NVIDIA)
+            elif any(x in lower for x in ("amd", "advanced micro devices", "radeon", "ati ")):
+                detected.append(GPUVendor.AMD)
+            elif "intel" in lower:
+                detected.append(GPUVendor.INTEL)
+        if detected:
+            # Prefer a discrete GPU on hybrid systems.
+            for vendor in (GPUVendor.NVIDIA, GPUVendor.AMD, GPUVendor.INTEL):
+                if vendor in detected:
+                    return vendor
 
     # Check via DRI
     for render_node in Path("/dev/dri").glob("renderD*") if Path("/dev/dri").exists() else []:
@@ -78,30 +90,53 @@ def _detect_gpu_model(gpu_vendor: GPUVendor) -> Optional[str]:
     # Fall back to lspci
     lspci_out = run_cmd(["lspci"])
     if lspci_out:
+        fallback = None
+        markers = {
+            GPUVendor.NVIDIA: ("nvidia", "nouveau"),
+            GPUVendor.AMD: ("amd", "advanced micro devices", "radeon", "ati "),
+            GPUVendor.INTEL: ("intel",),
+        }.get(gpu_vendor, ())
         for line in lspci_out.splitlines():
             lower = line.lower()
-            if "vga compatible" in lower or "3d controller" in lower:
-                # Extract the model name after the controller type
+            if any(kind in lower for kind in (
+                "vga compatible", "3d controller", "display controller"
+            )):
                 parts = line.split(":", 2)
-                if len(parts) >= 3:
-                    return parts[2].strip()
-                return line.strip()
+                model = parts[2].strip() if len(parts) >= 3 else line.strip()
+                if any(marker in lower for marker in markers):
+                    return model
+                if fallback is None:
+                    fallback = model
+        return fallback
 
     return None
 
 
+class SteamCheckError(RuntimeError):
+    """Raised when it is impossible to determine whether Steam is running."""
+
+
 def is_steam_running() -> bool:
-    """Check whether any Steam process is currently running."""
+    """Check whether Steam is running; fail closed if the check fails."""
+    import subprocess
+
     try:
-        import subprocess
         result = subprocess.run(
-            ["pgrep", "-x", "steam"],
+            ["pgrep", "-x", "steam|steamwebhelper|steam.exe"],
             capture_output=True,
             timeout=5,
         )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        raise SteamCheckError(f"Could not check whether Steam is running: {e}") from e
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
         return False
+    detail = result.stderr.decode(errors="replace").strip() if result.stderr else ""
+    raise SteamCheckError(
+        f"Could not check whether Steam is running (pgrep exited with "
+        f"{result.returncode}){': ' + detail if detail else ''}"
+    )
 
 
 # ─── System-aware defaults ────────────────────────────────────────────────
@@ -184,7 +219,6 @@ def preferred_proton(available: list) -> Optional[str]:
 
     E.g., CachyOS users should prefer proton-cachyos-slr if available.
     """
-    from protontune.models import ProtonVersion
 
     distro = detect_distro()
 

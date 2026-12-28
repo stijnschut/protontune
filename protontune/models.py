@@ -22,6 +22,7 @@ class HardwareProfile:
     gpu_vendor: GPUVendor
     gpu_model: Optional[str] = None
     gpu_model_clean: Optional[str] = None  # Normalised for matching
+    display_session: Optional[str] = None
 
 
 @dataclass
@@ -31,6 +32,7 @@ class SteamGame:
     app_id: str
     name: str
     steam_path: str  # Which Steam root it was found under
+    install_path: Optional[str] = None
 
 
 @dataclass
@@ -64,6 +66,7 @@ class ProtonDBReport:
     rating: Optional[str] = None  # e.g. "Platinum", "Gold", "Silver", "Bronze", "Borked"
     comments: Optional[str] = None
     launch_options: Optional[str] = None  # Raw launch options string from report
+    variant: Optional[str] = None
 
 
 @dataclass
@@ -74,6 +77,7 @@ class ScoredOption:
     value: str  # e.g. "1"
     score: float
     source_report_count: int
+    kind: str = "env"  # env, wrapper, or arg
 
 
 @dataclass
@@ -87,6 +91,10 @@ class GameRecommendation:
     total_reports_scored: int
     score_confidence: float  # 0.0–1.0
     fallback_version: bool  # True if the ideal version was not installed
+    # None means leave the game's existing launch options unchanged.
+    preserve_launch_options: bool = False
+    skip_reason: Optional[str] = None
+    forced: bool = False
 
 
 @dataclass
@@ -105,8 +113,6 @@ CONFLICT_GROUPS: list[set[str]] = [
     {"PROTON_USE_WINED3D", "DXVK_ASYNC"},
     {"PROTON_USE_WINED3D", "DXVK_HUD"},
     {"PROTON_USE_WINED3D", "DXVK_CONFIG_FILE"},
-    # Sync backends — mutually exclusive
-    {"PROTON_NO_ESYNC", "PROTON_NO_FSYNC"},
 ]
 
 

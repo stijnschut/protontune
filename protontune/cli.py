@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import traceback
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from rich import box
 from rich.console import Console
@@ -14,47 +14,45 @@ from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
 from rich.text import Text
 
-from protontune import __app_name__, __version__
+from protontune import __app_name__, __version__, protondb
+from protontune import config as steam_config
 from protontune.config import (
+    apply_changes,
     create_backup,
     get_all_localconfig_paths,
     get_config_vdf_path,
-    get_first_localconfig_vdf,
     list_backups,
+    read_launch_options,
+    read_proton_version,
     restore_backup,
-    write_launch_options,
-    write_proton_version,
+    root_for_localconfig,
 )
 from protontune.exceptions import (
     add_exclusion,
     get_always_add,
-    get_forced_options,
-    get_forced_proton,
     is_excluded,
     load_exceptions,
     remove_exclusion,
-    save_exceptions,
     set_always_add,
     set_forced_options,
     set_forced_proton,
 )
-from protontune.hardware import detect_hardware, is_steam_running, system_defaults, preferred_proton
-from protontune.models import GPUVendor, SteamGame
-from protontune.proton import scan_proton_versions
+from protontune.hardware import SteamCheckError, detect_hardware, is_steam_running
+from protontune.launch import merge_launch_options, normalize_launch, settings_diff
+from protontune.models import GameRecommendation, GPUVendor, SteamGame
+from protontune.proton import resolve_proton, scan_proton_versions
 from protontune.protondb import (
     delete_dump_file,
     download_and_extract,
     find_dump_file,
     get_dump_age_days,
     get_dump_info,
-    is_dump_stale,
     list_available_dumps,
     list_dump_files,
-    load_reports_for_game,
 )
-from protontune.scoring import _DEFAULT_TRAILER, score_recommendations
-from protontune.settings import get_setting, load_settings, save_settings, update_setting
-from protontune.steam import scan_installed_games
+from protontune.recommendations import build_recommendation, make_context
+from protontune.settings import ConfigFileError, load_settings, update_setting
+from protontune.steam import find_steam_roots, scan_installed_games
 from protontune.utils import ensure_config_dir
 
 console = Console()
@@ -72,7 +70,7 @@ def _print_header(title: str) -> None:
 
 def _print_error(msg: str) -> None:
     """Print an error message."""
-    _err.print(f"[bold red]Error:[/] {msg}")
+    _err.print(Text("Error: ", style="bold red") + Text(msg))
 
 
 def _print_success(msg: str) -> None:
@@ -99,13 +97,82 @@ def _wait_for_enter() -> None:
 
 def _check_steam_closed() -> bool:
     """Check if Steam is running and warn the user."""
-    if is_steam_running():
+    try:
+        running = is_steam_running()
+    except SteamCheckError as e:
+        _print_error(f"{e} No changes will be written.")
+        return False
+    if running:
         _print_error(
             "Steam is currently running. All Steam configuration changes require "
             "Steam to be fully closed. Please exit Steam and try again."
         )
         return False
     return True
+
+
+def _report_missing_configs() -> None:
+    """Explain which Steam installations cannot be modified and why."""
+    for root in find_steam_roots():
+        missing = []
+        if not (root / "config" / "config.vdf").is_file():
+            missing.append(str(root / "config" / "config.vdf"))
+        userdata = root / "userdata"
+        accounts = list(userdata.glob("*/config/localconfig.vdf")) if userdata.is_dir() else []
+        if not accounts:
+            missing.append(str(userdata / "<account>" / "config" / "localconfig.vdf"))
+        if missing:
+            _print_warning(
+                f"Steam installation at {root} cannot be changed. Missing: "
+                + ", ".join(missing)
+            )
+
+
+def _select_account(required: bool = True) -> Optional[tuple[Path, Path, Path]]:
+    """Choose a Steam account and return its root, localconfig, and config."""
+    accounts: list[tuple[Path, Path, Path]] = []
+    for local in get_all_localconfig_paths():
+        root = root_for_localconfig(local)
+        config = get_config_vdf_path(root)
+        if config:
+            accounts.append((root, local, config))
+
+    _report_missing_configs()
+    if not accounts:
+        if required:
+            _print_error("Could not locate Steam configuration files.")
+        return None
+    if len(accounts) == 1:
+        return accounts[0]
+
+    console.print("[bold]Select the Steam account to use:[/]")
+    for i, (root, local, _) in enumerate(accounts, 1):
+        account = local.parents[1].name
+        name = _account_name(root, account)
+        label = f"{name} ({account})" if name else account
+        console.print(Text(f"  {i}. {label} — {local}"))
+    choices = [str(i) for i in range(1, len(accounts) + 1)] + ["0"]
+    choice = Prompt.ask(
+        "[bold]Steam account (0 to cancel)[/]",
+        choices=choices,
+        default="0",
+    )
+    if choice == "0":
+        return None
+    return accounts[int(choice) - 1]
+
+
+def _account_name(root: Path, account: str) -> str:
+    import vdf
+
+    try:
+        data = vdf.loads((root / "config" / "loginusers.vdf").read_text(encoding="utf-8"))
+        for steam_id, user in data.get("users", {}).items():
+            if str(int(steam_id) & 0xFFFFFFFF) == account and isinstance(user, dict):
+                return str(user.get("PersonaName") or user.get("AccountName") or "")
+    except (OSError, UnicodeError, SyntaxError, ValueError, AttributeError):
+        pass
+    return ""
 
 
 def _gpu_vendor_display(vendor: GPUVendor) -> str:
@@ -277,6 +344,11 @@ def _scan_library_and_hardware() -> None:
         console.print(f"[bold]GPU Model:[/] {hardware.gpu_model}")
     console.print()
 
+    for root in find_steam_roots():
+        console.print(Text(f"Steam installation: {root}"))
+    _report_missing_configs()
+    console.print()
+
     # Display games
     console.print(f"[bold]Installed Games:[/] {len(games)} found")
     if games:
@@ -319,6 +391,45 @@ def _scan_library_and_hardware() -> None:
     _wait_for_enter()
 
 
+def _proton_id(rec: GameRecommendation) -> Optional[str]:
+    if rec.proton_version:
+        return rec.proton_version.internal_name or rec.proton_version.name
+    return None
+
+
+def _final_launch(rec: GameRecommendation, current: str, replace: bool = False) -> Optional[str]:
+    """Return the launch options to write, or None to leave them unchanged."""
+    if rec.preserve_launch_options:
+        return None
+    if replace:
+        proposed = rec.combined_launch_string
+        return normalize_launch(proposed) if proposed else ""
+    if not rec.combined_launch_string:
+        return None
+    return merge_launch_options(
+        current,
+        rec.combined_launch_string,
+        prefer_proposed=rec.forced,
+    )
+
+
+def _show_diff(game: SteamGame, current: str, final: Optional[str],
+               current_proton: Optional[str], proposed_proton: Optional[str]) -> None:
+    after_launch = current if final is None else final
+    after_proton = proposed_proton if proposed_proton is not None else current_proton
+    console.print(Text(f"{game.name} ({game.app_id})", style="bold"))
+    for line in settings_diff(current, after_launch, current_proton, after_proton).splitlines():
+        style = ""
+        if line.startswith(("---", "+++", "@@")):
+            style = "dim"
+        elif line.startswith("-"):
+            style = "red"
+        elif line.startswith("+"):
+            style = "green"
+        console.print(Text(line, style=style))
+    console.print()
+
+
 def _view_recommendations() -> None:
     """Menu option 2: select games and show dry-run recommendations."""
     _print_header("Recommendations (Dry Run)")
@@ -332,13 +443,19 @@ def _view_recommendations() -> None:
     age = get_dump_age_days()
     if age and age > 90:
         months = age // 30
-        _print_warning(f"ProtonDB data is ~{months} month(s) old. Newer data is available — use option 5 to update.")
+        _print_warning(
+            f"ProtonDB data is ~{months} month(s) old. Use option 5 to check for newer data."
+        )
         console.print()
+
+    account = _select_account(required=False)
+    if account is None and len(get_all_localconfig_paths()) > 1:
+        return
 
     with console.status("[bold green]Scanning..."):
         hardware = detect_hardware()
-        games = scan_installed_games()
-        protons = scan_proton_versions()
+        games = scan_installed_games(account[0]) if account else scan_installed_games()
+        protons = scan_proton_versions(account[0]) if account else scan_proton_versions()
 
     if not games:
         _print_warning("No installed games detected!")
@@ -350,14 +467,11 @@ def _view_recommendations() -> None:
         _wait_for_enter()
         return
 
-    # Let user pick games
     selected = _select_games(games)
     if not selected:
         return
 
-    min_reports = get_setting("min_reports_for_recommendation", 3)
-    confidence_threshold = get_setting("confidence_threshold", 0.3)
-
+    context = make_context(hardware, protons)
     console.clear()
     _print_header("Recommendations")
     hardware_str = f"Hardware: [bold]{_gpu_vendor_display(hardware.gpu_vendor)}[/]"
@@ -365,74 +479,48 @@ def _view_recommendations() -> None:
         hardware_str += f" ({hardware.gpu_model})"
     console.print(hardware_str)
 
-    # System-aware defaults
-    sys_defaults = system_defaults(hardware)
-    sys_preferred_proton = preferred_proton(protons)
-    if sys_defaults or sys_preferred_proton:
-        info = []
-        if sys_defaults:
-            info.append("System defaults: " + ", ".join(
-                f"[green]{k}={v}[/]" for k, v in sys_defaults.items()
-            ))
-        if sys_preferred_proton:
-            info.append(f"Distro-preferred Proton: [cyan]{sys_preferred_proton}[/]")
-        for line in info:
-            console.print(line)
+    if context.defaults:
+        console.print(Text("System defaults: " + ", ".join(
+            f"{k}={v}" for k, v in context.defaults.items()
+        )))
+    if context.preferred_proton:
+        console.print(Text(f"Distro-preferred Proton: {context.preferred_proton}"))
     console.print()
 
     with console.status("[bold green]Generating recommendations..."):
-        results: list[tuple[SteamGame, Optional[Any]]] = []
-        for game in selected:
-            reports = load_reports_for_game(game.app_id)
-            if len(reports) < min_reports:
-                results.append((game, None))
-                continue
-            rec = score_recommendations(game, reports, hardware, protons)
-            results.append((game, rec))
+        results = [(game, build_recommendation(game, context)) for game in selected]
 
     recommended_count = 0
     skipped_count = 0
-    low_confidence_count = 0
 
     for game, rec in results:
-        if not rec:
+        if rec.skip_reason:
             skipped_count += 1
+            console.print(Text(f"Skipped {game.name} ({game.app_id}): {rec.skip_reason}", style="yellow"))
             continue
 
-        if rec.score_confidence < confidence_threshold:
-            low_confidence_count += 1
-
-        table = Table(box=box.SQUARE, title=f"[bold]{game.name}[/] ({game.app_id})", title_style="bold")
+        table = Table(box=box.SQUARE, title=Text(f"{game.name} ({game.app_id})", style="bold"))
         table.add_column("Setting", style="cyan", width=20)
         table.add_column("Value", style="white")
 
         if rec.proton_version:
-            version_display = rec.proton_version.name
+            version_display = f"{rec.proton_version.name} [{rec.proton_version.internal_name}]"
             if rec.fallback_version:
-                version_display += " [yellow](fallback)[/]"
-            if sys_preferred_proton:
-                version_display += f" [cyan]\u2192 {sys_preferred_proton} (distro)[/]"
-            table.add_row("Proton", version_display)
+                version_display += " (fallback)"
+            table.add_row("Proton", Text(version_display))
         else:
-            table.add_row("Proton", "[dim]No recommendation[/]")
+            table.add_row("Proton", "[dim]Keep current setting[/]")
 
-        # Merge system defaults into launch options display
-        launch_display = rec.combined_launch_string
-        if sys_defaults and launch_display != _DEFAULT_TRAILER:
-            sys_prefix = " ".join(f"{k}={v}" for k, v in sys_defaults.items())
-            launch_display = launch_display.replace(
-                _DEFAULT_TRAILER, f"{sys_prefix} {_DEFAULT_TRAILER}"
+        if rec.preserve_launch_options:
+            table.add_row("Launch Options", "[dim]Keep current launch options[/]")
+        else:
+            table.add_row(
+                "Launch Options",
+                Text(rec.combined_launch_string or "(no additional launch options recommended)"),
             )
-        elif sys_defaults:
-            sys_prefix = " ".join(f"{k}={v}" for k, v in sys_defaults.items())
-            launch_display = f"{sys_prefix} {_DEFAULT_TRAILER}"
 
-        table.add_row("Launch Options", launch_display or "[dim](none)[/]")
-
-        always_add = get_always_add().strip()
-        if always_add:
-            table.add_row("Personal add-on", f"[green]{always_add}[/] (before gamemoderun)")
-
+        if rec.forced:
+            table.add_row("Source", "Forced (user exception)")
         table.add_row("Confidence", f"{rec.score_confidence:.0%} ({rec.total_reports_scored} reports)")
 
         if rec.launch_options:
@@ -441,22 +529,33 @@ def _view_recommendations() -> None:
             opts_table.add_column("Score")
             opts_table.add_column("Reports")
             for opt in rec.launch_options[:5]:
-                opts_table.add_row(
-                    f"{opt.key}={opt.value}",
-                    f"{opt.score:.3f}",
-                    str(opt.source_report_count),
-                )
+                label = f"{opt.key}={opt.value}" if opt.kind == "env" else opt.value
+                opts_table.add_row(Text(label), f"{opt.score:.3f}", str(opt.source_report_count))
             table.add_row("Top Options", opts_table)
 
         console.print(table)
         console.print()
+
+        if account:
+            current = read_launch_options(game.app_id, account[1])
+            if current is None:
+                _print_error(f"Could not read current launch options for {game.name}.")
+            else:
+                try:
+                    final = _final_launch(rec, current)
+                    _show_diff(
+                        game, current, final,
+                        read_proton_version(game.app_id, account[2]),
+                        _proton_id(rec),
+                    )
+                except ValueError as e:
+                    _print_error(str(e))
         recommended_count += 1
 
     console.print(Panel(
         f"[bold]Summary[/]\n"
         f"Recommendations shown: {recommended_count}\n"
-        f"Skipped (insufficient data): {skipped_count}\n"
-        f"Low confidence: {low_confidence_count}",
+        f"Skipped: {skipped_count}",
         box=box.ROUNDED,
     ))
 
@@ -480,21 +579,21 @@ def _apply_optimizations() -> None:
     age = get_dump_age_days()
     if age and age > 90:
         months = age // 30
-        _print_warning(f"ProtonDB data is ~{months} month(s) old. Newer data is available — use option 5 to update.")
+        _print_warning(
+            f"ProtonDB data is ~{months} month(s) old. Use option 5 to check for newer data."
+        )
         console.print()
 
-    config_vdf = get_config_vdf_path()
-    localconfig_path = get_first_localconfig_vdf()
-
-    if not config_vdf or not localconfig_path:
-        _print_error("Could not locate Steam configuration files.")
+    account = _select_account()
+    if account is None:
         _wait_for_enter()
         return
+    root, localconfig_path, config_vdf = account
 
     with console.status("[bold green]Scanning system..."):
         hardware = detect_hardware()
-        games = scan_installed_games()
-        protons = scan_proton_versions()
+        games = scan_installed_games(root)
+        protons = scan_proton_versions(root)
 
     if not games:
         _print_warning("No installed games detected!")
@@ -510,103 +609,73 @@ def _apply_optimizations() -> None:
     if not selected:
         return
 
-    min_reports = get_setting("min_reports_for_recommendation", 3)
-    confidence_threshold = get_setting("confidence_threshold", 0.3)
-
-    to_apply: list[tuple[SteamGame, str, Optional[str], str]] = []
-
-    # System-aware defaults calculated once
-    sys_defaults = system_defaults(hardware)
-    sys_preferred_proton = preferred_proton(protons)
-
+    context = make_context(hardware, protons)
+    recommendations: list[GameRecommendation] = []
     with console.status("[bold green]Generating recommendations..."):
         for game in selected:
-            if is_excluded(game.app_id):
-                continue
-
-            forced_opts = get_forced_options(game.app_id)
-            forced_proton = get_forced_proton(game.app_id)
-
-            if forced_opts is not None or forced_proton is not None:
-                to_apply.append((
-                    game,
-                    forced_opts if forced_opts else "",
-                    forced_proton,
-                    "[yellow]forced (user exception)[/]",
+            rec = build_recommendation(game, context)
+            if rec.skip_reason:
+                console.print(Text(
+                    f"Skipped {game.name} ({game.app_id}): {rec.skip_reason}",
+                    style="yellow",
                 ))
-                continue
+            else:
+                recommendations.append(rec)
 
-            reports = load_reports_for_game(game.app_id)
-            if len(reports) < min_reports:
-                continue
-
-            rec = score_recommendations(game, reports, hardware, protons)
-            if not rec or rec.score_confidence < confidence_threshold:
-                continue
-
-            # Merge system-aware defaults into community recommendations
-            launch_opts = rec.combined_launch_string
-            if sys_defaults:
-                # Inject system defaults before %command%
-                sys_prefix = " ".join(f"{k}={v}" for k, v in sys_defaults.items())
-                if launch_opts == _DEFAULT_TRAILER:
-                    launch_opts = f"{sys_prefix} {_DEFAULT_TRAILER}"
-                else:
-                    # Insert before gamemoderun %command%
-                    launch_opts = launch_opts.replace(
-                        _DEFAULT_TRAILER,
-                        f"{sys_prefix} {_DEFAULT_TRAILER}"
-                    )
-
-            # Use distro-preferred Proton if available
-            proton_name = rec.proton_version.internal_name if rec.proton_version else None
-            if sys_preferred_proton:
-                proton_name = sys_preferred_proton
-
-            # User's personal always-add options — inserted before %command%
-            always_add = get_always_add().strip()
-            if always_add:
-                trailer = _DEFAULT_TRAILER
-                launch_opts = launch_opts.replace(
-                    trailer, f"{always_add} {trailer}"
-                )
-
-            to_apply.append((
-                game,
-                launch_opts,
-                proton_name,
-                f"confidence {rec.score_confidence:.0%}",
-            ))
-
-    if not to_apply:
+    if not recommendations:
         _print_info("No optimizations available for the selected games.")
         _wait_for_enter()
         return
 
-    console.clear()
+    snapshot = {
+        localconfig_path: localconfig_path.read_bytes(),
+        config_vdf: config_vdf.read_bytes(),
+    }
+
+    console.print()
     _print_header("Changes Preview")
-    _print_warning(f"Steam must be closed. {len(to_apply)} game(s) will be modified.")
-    console.print()
+    console.print(Text(f"Steam account: {localconfig_path}"))
+    mode = Prompt.ask(
+        "[bold]Launch options: merge with existing settings or replace them?[/]",
+        choices=["merge", "replace", "cancel"],
+        default="merge",
+    )
+    if mode == "cancel":
+        _print_info("Optimisation cancelled.")
+        _wait_for_enter()
+        return
 
-    change_table = Table(box=box.SQUARE)
-    change_table.add_column("Game", style="bold")
-    change_table.add_column("AppID", style="dim")
-    change_table.add_column("Launch Options", style="cyan")
-    change_table.add_column("Proton", style="yellow")
-    change_table.add_column("Source")
+    changes: list[tuple[str, Optional[str], Optional[str]]] = []
+    shown: list[tuple[SteamGame, str, Optional[str], Optional[str], Optional[str]]] = []
+    for rec in recommendations:
+        game = rec.game
+        current = read_launch_options(game.app_id, localconfig_path)
+        if current is None:
+            _print_error(f"Could not read current launch options for {game.name}. Aborting.")
+            _wait_for_enter()
+            return
+        try:
+            final = _final_launch(rec, current, replace=(mode == "replace"))
+        except ValueError as e:
+            console.print(Text(f"Skipped {game.name}: {e}", style="yellow"))
+            continue
 
-    for game, opts, proton, reason in to_apply:
-        change_table.add_row(
-            game.name,
-            game.app_id,
-            opts or "[dim](clear)[/]",
-            proton or "[dim](none)[/]",
-            reason,
-        )
+        current_proton = read_proton_version(game.app_id, config_vdf)
+        proton = _proton_id(rec)
+        _show_diff(game, current, final, current_proton, proton)
 
-    console.print(change_table)
-    console.print()
+        write_launch = final if final is not None and final != current else None
+        write_proton = proton if proton is not None and proton != current_proton else None
+        if write_launch is not None or write_proton is not None:
+            changes.append((game.app_id, write_launch, write_proton))
+            shown.append((game, current, write_launch, current_proton, write_proton))
 
+    if not changes:
+        _print_info("No changes to apply.")
+        _wait_for_enter()
+        return
+
+    _print_warning(f"Steam must be closed. {len(changes)} game(s) will be modified.")
     if not Confirm.ask("[bold yellow]Apply these changes?[/]", default=False):
         _print_info("Optimisation cancelled.")
         _wait_for_enter()
@@ -620,41 +689,42 @@ def _apply_optimizations() -> None:
         _wait_for_enter()
         return
 
+    if not _check_steam_closed():
+        _wait_for_enter()
+        return
+
     with console.status("[bold green]Creating backup..."):
-        summary = f"{len(to_apply)} game(s) optimised"
-        ts = create_backup(summary)
+        summary = f"{len(changes)} game(s) optimised"
+        ts = create_backup(summary, extra_paths=[config_vdf, localconfig_path])
 
     if not ts:
-        _print_error("Failed to create backup. Aborting.")
+        _print_error(f"Failed to create backup. Aborting. {steam_config.last_error or ''}")
         _wait_for_enter()
         return
 
     _print_success(f"Backup created: {ts}")
 
-    applied = 0
-    errors = 0
-    with console.status("[bold green]Applying..."):
-        for game, opts, proton_name, _reason in to_apply:
-            ok = True
-
-            if not write_launch_options(game.app_id, opts, localconfig_path):
-                _print_error(f"Failed: launch options for {game.name}")
-                ok = False
-
-            if proton_name and not write_proton_version(game.app_id, proton_name, config_vdf):
-                _print_error(f"Failed: Proton version for {game.name}")
-                ok = False
-
-            if ok:
-                applied += 1
-            else:
-                errors += 1
+    try:
+        with console.status("[bold green]Applying..."):
+            apply_changes(changes, localconfig_path, config_vdf, expected=snapshot)
+    except Exception as e:
+        _print_error(f"Failed to apply changes: {e}")
+        _print_info(f"A backup was saved as '{ts}' — you can restore via option 4.")
+        _wait_for_enter()
+        return
 
     console.print()
-    _print_success(f"Applied: {applied} game(s)")
-    if errors:
-        _print_warning(f"Errors: {errors}")
-        _print_info(f"A backup was saved as '{ts}' — you can restore via option 4.")
+    for game, before, after, before_proton, after_proton in shown:
+        console.print(Text(f"{game.name} ({game.app_id})", style="bold"))
+        console.print(Text(f"  Launch options before: {before or '(none)'}"))
+        console.print(Text(
+            f"  Launch options after:  {(after if after is not None else before) or '(none)'}"
+        ))
+        console.print(Text(f"  Proton before: {before_proton or '(Steam default)'}"))
+        console.print(Text(
+            f"  Proton after:  {after_proton or before_proton or '(Steam default)'}"
+        ))
+    _print_success(f"Applied: {len(changes)} game(s)")
     _print_info("Start Steam for changes to take effect.")
 
     _wait_for_enter()
@@ -701,6 +771,47 @@ def _restore_backup() -> None:
         return
 
     selected = backups[choice - 1]["timestamp"]
+    legacy_mapping: dict[str, Path] = {}
+
+    try:
+        legacy = steam_config.legacy_backup_details(selected)
+    except (OSError, ValueError) as e:
+        _print_error(f"Cannot restore backup {selected}. {e}")
+        _wait_for_enter()
+        return
+
+    if legacy is not None:
+        _print_info("This backup was created by an earlier version of ProtonTune.")
+        used: set[Path] = {
+            e["target"].resolve() for e in legacy["entries"] if e["target"] is not None
+        }
+        for entry in legacy["entries"]:
+            name = entry["backup"]
+            target = entry["target"]
+            if target is None:
+                available = [
+                    p for p in entry["candidates"] if p.resolve() not in used
+                ]
+                if not available:
+                    _print_error(f"No restore destination is available for {name}.")
+                    _wait_for_enter()
+                    return
+                console.print(Text(f"Choose where to restore {name}:", style="bold"))
+                for i, path in enumerate(available, 1):
+                    console.print(Text(f"  {i}. {path}"))
+                answer = Prompt.ask(
+                    "[bold]Destination (0 to cancel)[/]",
+                    choices=[str(i) for i in range(len(available) + 1)],
+                    default="0",
+                )
+                if answer == "0":
+                    _print_info("Restore cancelled.")
+                    _wait_for_enter()
+                    return
+                target = available[int(answer) - 1]
+                used.add(target.resolve())
+            legacy_mapping[name] = target
+            console.print(Text(f"  {name} -> {target}"))
 
     if not Confirm.ask(
         f"[bold red]Restore backup from {selected}? This will overwrite "
@@ -712,13 +823,17 @@ def _restore_backup() -> None:
         return
 
     with console.status("[bold green]Restoring..."):
-        ok = restore_backup(selected)
+        if legacy is not None:
+            ok = restore_backup(selected, legacy_mapping=legacy_mapping)
+        else:
+            ok = restore_backup(selected)
 
     if ok:
         _print_success(f"Backup {selected} restored successfully.")
         _print_info("Start Steam for the restored configuration to take effect.")
     else:
-        _print_error(f"Failed to restore backup {selected}.")
+        detail = f" {steam_config.last_error}" if steam_config.last_error else ""
+        _print_error(f"Failed to restore backup {selected}.{detail}")
 
     _wait_for_enter()
 
@@ -764,8 +879,10 @@ def _refresh_protondb_data() -> None:
                 _print_error(
                     "Could not fetch dump list from GitHub. "
                     "Check your internet connection and try again, "
-                    "or use manual download (option 3)."
+                    "or use manual download (option 4)."
                 )
+                if protondb.last_download_error:
+                    _print_error(protondb.last_download_error)
                 _wait_for_enter()
                 continue
 
@@ -807,7 +924,7 @@ def _refresh_protondb_data() -> None:
 
                 # Offer to delete old dump files
                 old_files = [f for f in list_dump_files()
-                             if f.name != new_info.get("path", "").split("/")[-1]]
+                             if new_info and f.resolve() != Path(new_info["path"]).resolve()]
                 if old_files:
                     console.print()
                     _print_info(f"Found {len(old_files)} older data file(s):")
@@ -821,8 +938,12 @@ def _refresh_protondb_data() -> None:
             else:
                 _print_error(
                     "Download or extraction failed. "
-                    "Try manual download (option 3)."
+                    "Try manual download (option 4)."
                 )
+
+            if protondb.last_download_error:
+
+                _print_error(protondb.last_download_error)
 
             _wait_for_enter()
 
@@ -833,8 +954,10 @@ def _refresh_protondb_data() -> None:
             if not dumps:
                 _print_error(
                     "Could not fetch dump list from GitHub. "
-                    "Check your internet connection or use option 3 for manual setup."
+                    "Check your internet connection or use option 4 for manual setup."
                 )
+                if protondb.last_download_error:
+                    _print_error(protondb.last_download_error)
                 _wait_for_enter()
                 continue
 
@@ -929,8 +1052,8 @@ def _refresh_protondb_data() -> None:
                 "     (e.g., reports_jul1_2026.tar.gz, ~60 MB)\n"
                 "  3. Extract it to:\n"
                 "     [bold]~/.config/steam-proton-optimizer/data/[/]\n"
-                "  4. The extracted [bold]reports/[/] directory should contain\n"
-                "     one JSON file per game (e.g., 730.json for CS:GO/CS2).\n\n"
+                "  4. The extracted archive normally contains [bold]reports_piiremoved.json[/].\n"
+                "     Older per-game [bold]reports/[/] directories are also supported.\n\n"
                 "[bold]Note:[/] The data is provided under the Open Database License\n"
                 "(ODbL). You're free to use it for any purpose, as long as you\n"
                 "attribute ProtonDB and share-alike any derived databases."
@@ -1047,8 +1170,11 @@ def _manage_exceptions() -> None:
                     console.print(f"  {pv.name}")
                 console.print()
             pname = Prompt.ask("[bold]Proton version name[/]")
-            if set_forced_proton(app_id, pname):
-                _print_success(f"Forced Proton set for {app_id}")
+            resolved = resolve_proton(protons, pname)
+            if resolved is None:
+                _print_error(f"'{pname}' does not match an installed Proton version.")
+            elif set_forced_proton(app_id, resolved.internal_name):
+                _print_success(f"Forced Proton set for {app_id}: {resolved.internal_name}")
             else:
                 _print_error("Failed to set forced Proton")
         elif choice == "6":
@@ -1098,21 +1224,37 @@ def _settings_menu() -> None:
         if choice == "0":
             break
         elif choice == "1":
-            val = IntPrompt.ask("[bold]Max backups[/]", default=20)
-            update_setting("max_backups", max(1, val))
-            _print_success(f"max_backups set to {max(1, val)}")
+            val = IntPrompt.ask("[bold]Max backups[/]", default=settings["max_backups"])
+            saved = update_setting("max_backups", max(1, val))
+            if saved:
+                _print_success(f"max_backups set to {max(1, val)}")
+            else:
+                _print_error("Failed to save settings")
         elif choice == "2":
-            val = IntPrompt.ask("[bold]Min reports[/]", default=3)
-            update_setting("min_reports_for_recommendation", max(1, val))
-            _print_success(f"min_reports set to {max(1, val)}")
+            val = IntPrompt.ask(
+                "[bold]Min reports[/]",
+                default=settings["min_reports_for_recommendation"],
+            )
+            saved = update_setting("min_reports_for_recommendation", max(1, val))
+            if saved:
+                _print_success(f"min_reports set to {max(1, val)}")
+            else:
+                _print_error("Failed to save settings")
         elif choice == "3":
-            val = Prompt.ask("[bold]Confidence threshold (0.0 - 1.0)[/]", default="0.3")
+            val = Prompt.ask(
+                "[bold]Confidence threshold (0.0 - 1.0)[/]",
+                default=str(settings["confidence_threshold"]),
+            )
             try:
                 fval = float(val)
-                update_setting("confidence_threshold", max(0.0, min(1.0, fval)))
-                _print_success(f"confidence_threshold set to {max(0.0, min(1.0, fval)):.0%}")
+                if not 0.0 <= fval <= 1.0:
+                    raise ValueError
+                if update_setting("confidence_threshold", fval):
+                    _print_success(f"confidence_threshold set to {fval:.0%}")
+                else:
+                    _print_error("Failed to save settings")
             except ValueError:
-                _print_error("Invalid number")
+                _print_error("Invalid number; enter a value from 0.0 to 1.0")
 
         _wait_for_enter()
 
@@ -1151,6 +1293,9 @@ def main() -> None:
         except KeyboardInterrupt:
             console.print("\n\n[bold yellow]Interrupted. Exiting.[/]")
             break
+        except ConfigFileError as e:
+            _print_error(f"{e}\nFix or move this file, then try again. The file was not changed.")
+            _wait_for_enter()
         except Exception as e:
             _print_error(f"Unexpected error: {e}")
             console.print(f"\n[dim]{traceback.format_exc()}[/]")

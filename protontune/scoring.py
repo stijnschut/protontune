@@ -2,7 +2,7 @@
 
 Scores individual launch options from ProtonDB reports using a
 frequency-based model. Only options that appear in a meaningful
-percentage of reports are included. Gamemoderun is always appended.
+percentage of reports are included. Gamemoderun is appended when it is installed.
 """
 
 from __future__ import annotations
@@ -11,24 +11,37 @@ import re
 from datetime import datetime
 from typing import Optional
 
+from protontune.filtering import (
+    automatic_arg_allowed,
+    automatic_env_allowed,
+    is_shell_report,
+    renderer_argument,
+)
+from protontune.launch import (
+    LaunchOptions,
+    argument_units,
+    parse_launch,
+    tokenize,
+    unquote,
+    wrapper_name,
+)
 from protontune.models import (
     CONFLICT_GROUPS,
-    GPUVendor,
     GameRecommendation,
+    GPUVendor,
     HardwareProfile,
     ProtonDBReport,
     ProtonVersion,
     ScoredOption,
     SteamGame,
 )
-from protontune.proton import find_closest_proton
+from protontune.proton import _sort_key_version, find_closest_proton
+from protontune.utils import find_executable
 
 # Minimum frequency threshold: an option must appear in at least this
 # fraction of high-quality reports to be included.
-_MIN_FREQUENCY = 0.03  # 3%
-
-# Default trailer appended to all launch strings
-_DEFAULT_TRAILER = "gamemoderun %command%"
+_MIN_FREQUENCY = 0.15  # 15%
+_MIN_OPTION_REPORTS = 2
 
 # Options that are merely cosmetic/monitoring, not game-fixing.
 # Filtered out even if they score highly.
@@ -132,6 +145,69 @@ _NOISE_PREFIXES: set[str] = {
 
 
 
+def _weight(report: ProtonDBReport, reference: Optional[datetime]) -> float:
+    """Give recent reports more influence, with a one-year half-life."""
+    if reference is None:
+        return 1.0
+    date = report.reported_at
+    if not date or date == datetime.min:
+        return 0.5
+    age_days = max(0.0, (reference - date).total_seconds() / 86400.0)
+    return max(0.1, 0.5 ** (age_days / 365.0))
+
+
+def _reference_date(reports: list[ProtonDBReport]) -> Optional[datetime]:
+    dates = [
+        r.reported_at for r in reports
+        if isinstance(r.reported_at, datetime) and r.reported_at != datetime.min
+    ]
+    return max(dates) if dates else None
+
+
+def gpu_allowed(key: str, value: str, hardware: HardwareProfile) -> bool:
+    """Check whether an environment variable is suitable for the detected GPU."""
+    k = key.upper()
+    v = unquote(value).lower()
+    required: Optional[GPUVendor] = None
+
+    if (
+        any(part in k for part in ("NVAPI", "NVIDIA", "DLSS", "NGX"))
+        or k.startswith(("__NV_", "__GL_", "__GLX_", "NVPRESENT_", "NV_"))
+    ):
+        required = GPUVendor.NVIDIA
+    elif k.startswith(("RADV_", "AMD_", "AMDVLK_", "R600_", "SI_")) or "RDNA" in k:
+        required = GPUVendor.AMD
+    elif k.startswith(("INTEL_", "ANV_", "IGC_")):
+        required = GPUVendor.INTEL
+
+    if k in ("__GLX_VENDOR_LIBRARY_NAME", "MESA_LOADER_DRIVER_OVERRIDE", "FORCE_VK_VENDOR"):
+        if "nvidia" in v:
+            required = GPUVendor.NVIDIA
+        elif any(x in v for x in ("radeon", "radv", "amd")):
+            required = GPUVendor.AMD
+        elif any(x in v for x in ("iris", "intel", "anv", "crocus")):
+            required = GPUVendor.INTEL
+
+    return required is None or hardware.gpu_vendor == required
+
+
+# Only recommend installed wrappers that provide a general compatibility runtime.
+# Personal recording, overlay, display, and tuning wrappers remain user choices.
+_AUTOMATIC_WRAPPERS = {"steam-run", "steam-runtime"}
+
+
+def _wrapper_allowed(wrapper: str, hardware: HardwareProfile) -> bool:
+    name = wrapper_name(tokenize(wrapper)[0])
+    return name in _AUTOMATIC_WRAPPERS and bool(find_executable(name))
+
+
+def quote_value(value: str) -> str:
+    """Quote an environment value when the shell would otherwise split it."""
+    if value and re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", value):
+        return value
+    return '"' + re.sub(r'(["\\$`])', r'\\\1', value) + '"'
+
+
 def score_recommendations(
     game: SteamGame,
     reports: list[ProtonDBReport],
@@ -142,174 +218,278 @@ def score_recommendations(
     if not reports:
         return None
 
-    now = datetime.now()
     high_quality_reports = [
         r for r in reports
-        if r.rating and r.rating.lower() in ("platinum", "gold")
+        if r.rating and str(r.rating).lower() in ("platinum", "gold")
     ]
     if not high_quality_reports:
         high_quality_reports = reports
 
     total = len(high_quality_reports)
-    if total == 0:
-        return None
+    reference = _reference_date(reports)
+    total_weight = 0.0
 
-    # Count raw frequency of each option value
-    freq: dict[str, dict[str, int]] = {}  # key -> value -> count
+    # (kind, key) -> value -> [weighted count, report count]
+    freq: dict[tuple[str, str], dict[str, list[float]]] = {}
+
+    def count(kind: str, key: str, value: str, weight: float) -> None:
+        values = freq.setdefault((kind, key), {})
+        entry = values.setdefault(value, [0.0, 0])
+        entry[0] += weight
+        entry[1] += 1
 
     for report in high_quality_reports:
-        options = _parse_launch_options(report.launch_options)
-        if not options:
+        weight = _weight(report, reference)
+        total_weight += weight
+        try:
+            text = report.launch_options if isinstance(report.launch_options, str) else None
+            if text and is_shell_report(text):
+                continue
+            parsed = parse_launch(text, report=True)
+        except ValueError:
             continue
 
-        for key, value in options.items():
-            if key not in freq:
-                freq[key] = {}
-            freq[key][value] = freq[key].get(value, 0) + 1
+        for key, raw_value in parsed.env.items():
+            value = unquote(raw_value)
+            if (
+                gpu_allowed(key, raw_value, hardware)
+                and automatic_env_allowed(key, value, hardware)
+            ):
+                count("env", key, value, weight)
 
-    def _make_proton_only_rec() -> Optional[GameRecommendation]:
-        most_reported = _most_reported_proton(reports)
-        proton_version = _recommend_proton(available_proton, most_reported)
-        if not proton_version:
-            return None
-        return GameRecommendation(
-            game=game,
-            proton_version=proton_version,
-            launch_options=[],
-            combined_launch_string=_DEFAULT_TRAILER,
-            total_reports_scored=total,
-            score_confidence=min(1.0, total / 50.0),
-            fallback_version=(
-                most_reported is not None
-                and proton_version.name != most_reported
-            ),
-        )
+        seen_wrappers: set[str] = set()
+        for wrapper in parsed.wrappers:
+            name = wrapper_name(tokenize(wrapper)[0])
+            if name not in seen_wrappers and _wrapper_allowed(wrapper, hardware):
+                seen_wrappers.add(name)
+                count("wrapper", name, wrapper, weight)
 
-    # Build scored options from frequency counts
+        seen_args: set[str] = set()
+        for unit in argument_units(parsed.args):
+            arg = " ".join(unit)
+            if not automatic_arg_allowed(arg, hardware):
+                continue
+            arg = arg.lower()
+            flag = arg.split("=", 1)[0]
+            key = flag if flag.startswith(("-", "+")) else arg
+            if key not in seen_args:
+                seen_args.add(key)
+                count("arg", key, arg, weight)
+
+    # Choose one value per environment variable, wrapper, or argument.
     scored: list[ScoredOption] = []
-    for key, values in freq.items():
-        for value, count in values.items():
-            frequency = count / total
-            # Only keep options above the frequency threshold
-            if frequency >= _MIN_FREQUENCY:
-                scored.append(
-                    ScoredOption(
-                        key=key,
-                        value=value,
-                        score=frequency,
-                        source_report_count=count,
-                    )
-                )
+    for (kind, key), values in freq.items():
+        candidates = [
+            ScoredOption(
+                key=key,
+                value=value,
+                score=weighted / total_weight if total_weight else 0.0,
+                source_report_count=int(number),
+                kind=kind,
+            )
+            for value, (weighted, number) in values.items()
+        ]
+        best = max(candidates, key=lambda o: (o.score, o.source_report_count))
+        # Require support both in the weighted score and across all reports,
+        # so a handful of recent reports cannot dominate.
+        if (
+            best.score >= _MIN_FREQUENCY
+            and best.source_report_count >= _MIN_OPTION_REPORTS
+            and best.source_report_count / total >= _MIN_FREQUENCY / 2
+        ):
+            scored.append(best)
 
-    if not freq or not scored:
-        return _make_proton_only_rec()
-
-    # Sort by frequency descending
+    scored = [
+        o for o in scored
+        if o.kind != "env" or (
+            (not _is_noise(o) or o.key.upper() in _DISPLAY_ENV)
+            and not _is_cosmetic(o)
+        )
+    ]
     scored.sort(key=lambda o: o.score, reverse=True)
-
-    # Resolve conflicts (mutually exclusive options)
     scored = _resolve_conflicts(scored)
-
-    # Filter out noise and cosmetic options
-    scored = [o for o in scored if not _is_noise(o) and not _is_cosmetic(o)]
 
     most_reported = _most_reported_proton(reports)
     proton_version = _recommend_proton(available_proton, most_reported)
-    combined = _combine_launch_options(scored)
-
-    confidence = min(1.0, total / 50.0)
-
     return GameRecommendation(
         game=game,
         proton_version=proton_version,
         launch_options=scored,
-        combined_launch_string=combined,
+        combined_launch_string=_combine_launch_options(scored),
         total_reports_scored=total,
-        score_confidence=confidence,
+        score_confidence=min(1.0, total / 50.0),
         fallback_version=(
             proton_version is not None
             and most_reported is not None
-            and proton_version.name != most_reported
+            and not _matches_proton(proton_version, most_reported)
         ),
     )
 
 
 def _parse_launch_options(options_str: Optional[str]) -> dict[str, str]:
-    """Parse a launch options string into a dict of key=value pairs."""
-    if not options_str or not options_str.strip():
+    """Parse a launch options string into a dict of environment assignments."""
+    try:
+        parsed = parse_launch(options_str, report=True)
+    except ValueError:
         return {}
-
-    text = re.sub(r"%command%", "", options_str, flags=re.IGNORECASE).strip()
-
-    options: dict[str, str] = {}
-    pattern = re.compile(
-        r'(?P<key>[A-Z_][A-Z0-9_]*)\s*=\s*'
-        r'(?P<val>"(?:[^"\\]|\\.)*"|[^\s"\']+)',
-        re.IGNORECASE,
-    )
-    for match in pattern.finditer(text):
-        key = match.group("key").upper()
-        value = match.group("val").strip('"')
-        options[key] = value
-    return options
+    return {key: unquote(value) for key, value in parsed.env.items()}
 
 
 def _resolve_conflicts(options: list[ScoredOption]) -> list[ScoredOption]:
-    kept: list[ScoredOption] = []
-    removed_keys: set[str] = set()
+    removed: set[int] = set()
 
-    for conflict_group in CONFLICT_GROUPS:
-        group_options = [o for o in options if o.key in conflict_group]
+    groups = [
+        [o for o in options if o.kind == "env" and o.key in group]
+        for group in CONFLICT_GROUPS
+    ]
+    groups.append([
+        o for o in options if o.kind == "arg" and renderer_argument(o.key)
+    ])
+
+    for group_options in groups:
         if len(group_options) <= 1:
             continue
         best = max(group_options, key=lambda o: o.score)
-        for o in group_options:
-            if o.key != best.key:
-                removed_keys.add(o.key)
+        for option in group_options:
+            if option is not best:
+                removed.add(id(option))
 
-    for option in options:
-        if option.key not in removed_keys:
-            kept.append(option)
-    return kept
+    return [option for option in options if id(option) not in removed]
+
+
+_DISPLAY_ENV = {"SDL_VIDEODRIVER", "SDL_VIDEO_DRIVER", "GDK_BACKEND"}
 
 
 def _is_noise(option: ScoredOption) -> bool:
-    return option.key in _NOISE_PREFIXES
+    return option.key.upper() in _NOISE_PREFIXES
 
 
 def _is_cosmetic(option: ScoredOption) -> bool:
-    return option.key in _COSMETIC_PREFIXES
+    return option.key.upper() in _COSMETIC_PREFIXES
 
 
 def _combine_launch_options(options: list[ScoredOption]) -> str:
-    """Combine scored options into a launch options string.
+    """Combine scored options into a launch options string."""
+    launch = LaunchOptions()
+    for option in options:
+        if option.kind == "wrapper":
+            launch.wrappers.append(option.value)
+        elif option.kind == "arg":
+            launch.args.extend(tokenize(option.value))
+        else:
+            launch.env[option.key] = quote_value(option.value)
+    if find_executable("gamemoderun"):
+        launch.wrappers.append("gamemoderun")
+    return launch.render()
 
-    Gamemoderun %command% is always appended at the end and does not
-    count toward any limit.
-    """
-    if not options:
-        return _DEFAULT_TRAILER
 
-    parts = [f"{o.key}={o.value}" for o in options]
-    parts.append(_DEFAULT_TRAILER)
-    return " ".join(parts)
+def _latest(available: list[ProtonVersion]) -> Optional[ProtonVersion]:
+    if not available:
+        return None
+    official = [v for v in available if not v.is_custom]
+    pool = official or available
+    return max(pool, key=_sort_key_version)
+
+
+def _normalize_proton(value: str) -> Optional[str]:
+    """Normalize a reported Proton version; return None for unspecified values."""
+    text = value.strip()
+    lower = text.lower()
+    if lower in ("", "unknown", "default", "none", "null", "n/a", "native",
+                 "official", "notlisted", "not listed", "latest"):
+        return None
+    if lower in ("experimental", "proton experimental", "proton - experimental",
+                 "proton_experimental"):
+        return "Proton Experimental"
+    if lower in ("hotfix", "proton hotfix", "proton - hotfix", "proton_hotfix"):
+        return "Proton Hotfix"
+
+    match = re.fullmatch(
+        r"(?:proton[ _-]*)?(\d+)(?:\.(\d+))?(?:[.-]\d+[a-z0-9]*)*",
+        lower,
+    )
+    if match and not lower.startswith(("ge", "proton-ge")):
+        major, minor = match.group(1), match.group(2)
+        if lower.startswith("proton_") and minor is None and len(major) > 2:
+            # Internal identifiers such as proton_63 are uncommon in reports.
+            return text
+        return f"Proton {int(major)}.{int(minor or 0)}"
+    return text
+
+
+def _is_ge(version: ProtonVersion) -> bool:
+    name = f"{version.name} {version.internal_name}".lower()
+    return "ge-proton" in name or "proton-ge" in name or "proton_ge" in name
+
+
+def _matches_proton(version: ProtonVersion, target: str) -> bool:
+    if target == "__ge__":
+        return _is_ge(version)
+    names = {version.name.lower(), version.internal_name.lower()}
+    if target.lower() in names:
+        return True
+    if not version.is_custom:
+        normalized = _normalize_proton(version.name)
+        return normalized is not None and normalized.lower() == target.lower()
+    return False
 
 
 def _recommend_proton(
     available: list[ProtonVersion],
     most_reported: Optional[str],
 ) -> Optional[ProtonVersion]:
+    if not available:
+        return None
+    if most_reported == "__ge__":
+        ge = [v for v in available if _is_ge(v)]
+        if ge:
+            return max(ge, key=_sort_key_version)
+        return _latest(available)
     if most_reported:
+        for version in available:
+            if _matches_proton(version, most_reported):
+                return version
         return find_closest_proton(available, most_reported)
-    return None
+    return _latest(available)
 
 
 def _most_reported_proton(reports: list[ProtonDBReport]) -> Optional[str]:
-    version_counts: dict[str, int] = {}
-    for r in reports:
-        if r.rating and r.rating.lower() in ("platinum", "gold"):
-            key = r.proton_build or r.proton_version or "unknown"
-            version_counts[key] = version_counts.get(key, 0) + 1
-    if not version_counts:
+    """Choose the Proton version or variant supported by the most reports."""
+    good = [
+        r for r in reports
+        if r.rating and str(r.rating).lower() in ("platinum", "gold")
+    ]
+    if not good:
+        good = reports
+    reference = _reference_date(reports)
+    counts: dict[str, float] = {}
+
+    for report in good:
+        variant = str(report.variant or "").strip().lower()
+        if variant == "native":
+            continue
+        weight = _weight(report, reference)
+        value = report.proton_build or report.proton_version
+        normalized = _normalize_proton(str(value)) if value else None
+        lower = (normalized or "").lower()
+
+        choice: Optional[str] = None
+        if variant == "experimental" or normalized == "Proton Experimental":
+            choice = "Proton Experimental"
+        elif variant == "ge" or re.search(r"(?:^|[-_ ])ge(?:$|[-_ ])", lower):
+            # Individual GE builds are released frequently; combine their support.
+            choice = "__ge__"
+        elif normalized:
+            choice = normalized
+        elif variant == "official" or str(value or "").strip().lower() == "default":
+            choice = "__official__"
+        elif variant == "hotfix":
+            choice = "Proton Hotfix"
+
+        if choice:
+            counts[choice] = counts.get(choice, 0.0) + weight
+
+    if not counts:
         return None
-    return max(version_counts, key=version_counts.get)
+    best = max(counts, key=counts.get)
+    return None if best == "__official__" else best

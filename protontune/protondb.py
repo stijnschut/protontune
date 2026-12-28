@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import sqlite3
 import tarfile
 import tempfile
 from datetime import datetime
@@ -18,7 +19,14 @@ from pathlib import Path
 from typing import Optional
 
 from protontune.models import ProtonDBReport
-from protontune.utils import ensure_config_dir
+from protontune.report_index import (
+    PersistentIndex,
+    ReportIndexError,
+    metadata_for,
+    read_metadata,
+    write_index,
+)
+from protontune.utils import atomic_write, ensure_config_dir
 
 # Default data directory within the package
 _DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -38,45 +46,104 @@ def _data_dirs() -> list[Path]:
     return [_USER_DATA_DIR, _DEFAULT_DATA_DIR]
 
 
-def find_dump_file() -> Optional[Path]:
-    """Locate the ProtonDB data dump file on disk.
+def _read_manifest(data_dir: Path) -> dict:
+    try:
+        data = json.loads((data_dir / ".extracted.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
-    Searches for (in priority order):
-    - Extracted report directories (reports/*.json)
-    - reports_*.json (the PII-removed flat JSON from the GitHub dump)
-    - protondb_data*.csv / protondb_data*.json (legacy flat files)
-    - Un-extracted tar.gz archives
+
+def _dump_date(path: Path) -> float:
+    """Return the date represented by a dump, falling back to file timestamps."""
+    parsed = _parse_dump_date(path.name)
+    if parsed != (0, 0, 0):
+        try:
+            return datetime(*parsed).timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+
+    data_dir = path.parent
+    manifest = _read_manifest(data_dir)
+    sources = manifest.get("file_sources")
+    if isinstance(sources, dict):
+        matching = [
+            source for name, source in sources.items()
+            if isinstance(name, str) and (
+                name.startswith(path.name + "/") if path.is_dir() else name == path.name
+            )
+        ]
+        dates = [
+            _parse_dump_date(str(source).rsplit("/", 1)[-1])
+            for source in matching
+        ]
+        dates = [date for date in dates if date != (0, 0, 0)]
+        if dates:
+            try:
+                return datetime(*max(dates)).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        try:
+            return _file_date(path)
+        except OSError:
+            return 0.0
+
+    files = manifest.get("files", [])
+    if isinstance(files, list):
+        belongs = (
+            any(isinstance(f, str) and f.startswith(path.name + "/") for f in files)
+            if path.is_dir() else path.name in files
+        )
+        if belongs:
+            source = str(manifest.get("source", "")).rsplit("/", 1)[-1]
+            parsed = _parse_dump_date(source)
+            if parsed != (0, 0, 0):
+                try:
+                    return datetime(*parsed).timestamp()
+                except (ValueError, OverflowError, OSError):
+                    pass
+
+    try:
+        return _file_date(path)
+    except OSError:
+        return 0.0
+
+
+def _file_date(path: Path) -> float:
+    if path.is_dir():
+        times = [p.stat().st_mtime for p in path.glob("*.json") if p.is_file()]
+        if times:
+            return max(times)
+    return path.stat().st_mtime
+
+
+def find_dump_file() -> Optional[Path]:
+    """Locate the newest extracted ProtonDB dump on disk.
+
+    The user data directory takes precedence over the bundled data directory.
+    Within a directory, flat files and per-game report directories are compared
+    by date. Unextracted archives are returned only if no extracted data exists.
     """
     for data_dir in _data_dirs():
         if not data_dir.exists():
             continue
 
-        # 1. Extracted reports/ directory (per-game JSON files)
+        candidates: list[Path] = []
         reports_dir = data_dir / "reports"
-        if reports_dir.exists() and any(reports_dir.iterdir()):
-            return reports_dir
+        if reports_dir.is_dir() and any(reports_dir.glob("*.json")):
+            candidates.append(reports_dir)
 
-        # 2. Manifest from GitHub extraction — check for reports_*.json in data_dir
-        manifest = data_dir / ".extracted.json"
-        if manifest.exists():
-            # Find the extracted flat JSON file
-            for pattern in ("reports_*.json",):
-                matches = sorted(data_dir.glob(pattern))
-                if matches:
-                    return matches[-1]
-        # 3. Flat CSV/JSON files (legacy)
         for pattern in ("reports_*.json", "protondb_data*.csv",
                         "protondb_data*.json", "protondb-reports*.csv",
                         "protondb-reports*.json"):
-            matches = sorted(data_dir.glob(pattern))
-            if matches:
-                return matches[-1]
+            candidates.extend(p for p in data_dir.glob(pattern) if p.is_file())
 
-        # 4. Un-extracted tar.gz archives
-        for pattern in ("*.tar.gz",):
-            matches = sorted(data_dir.glob(pattern))
-            if matches:
-                return matches[-1]
+        if candidates:
+            return max(candidates, key=lambda p: (_dump_date(p), p.stat().st_mtime, p.name))
+
+        archives = [p for p in data_dir.glob("*.tar.gz") if p.is_file()]
+        if archives:
+            return max(archives, key=lambda p: (_dump_date(p), p.name))
 
     return None
 
@@ -88,13 +155,14 @@ def get_dump_info() -> Optional[dict]:
         return None
 
     if path.is_dir():
-        info = {
+        files = [p for p in path.rglob("*") if p.is_file()]
+        return {
             "path": str(path),
-            "modified": datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d"),
+            "size_mb": round(sum(p.stat().st_size for p in files) / (1024 * 1024), 2),
+            "modified": datetime.fromtimestamp(_dump_date(path)).strftime("%Y-%m-%d"),
             "format": "directory (extracted reports)",
+            "games": len(list(path.glob("*.json"))),
         }
-        game_count = len(list(path.glob("*.json"))) if path.exists() else 0
-        info["games"] = game_count
     else:
         info = {
             "path": str(path),
@@ -122,7 +190,7 @@ def is_dump_stale(days: int = 90) -> bool:
     if not path:
         return True
 
-    age = datetime.now() - datetime.fromtimestamp(path.stat().st_mtime)
+    age = datetime.now() - datetime.fromtimestamp(_dump_date(path))
     return age.days > days
 
 
@@ -131,7 +199,7 @@ def get_dump_age_days() -> Optional[int]:
     path = find_dump_file()
     if not path:
         return None
-    age = datetime.now() - datetime.fromtimestamp(path.stat().st_mtime)
+    age = datetime.now() - datetime.fromtimestamp(_dump_date(path))
     return age.days
 
 
@@ -158,16 +226,35 @@ def delete_dump_file(path: Path) -> bool:
     """
     try:
         path.unlink(missing_ok=True)
+        clear_cache()
+        index_path = _index_path()
+        metadata = read_metadata(index_path) if index_path.is_file() else None
+        if metadata:
+            try:
+                indexed_source = json.loads(metadata).get("source")
+            except (ValueError, AttributeError):
+                indexed_source = None
+            if indexed_source == str(path.absolute()):
+                index_path.unlink(missing_ok=True)
         # Clean up manifest if it references this file
         manifest = _USER_DATA_DIR / ".extracted.json"
         if manifest.exists():
-            import json
             try:
                 data = json.loads(manifest.read_text())
+                if not isinstance(data, dict):
+                    return True
                 files = data.get("files", [])
                 rel_name = path.name
-                if any(rel_name in f for f in files):
-                    manifest.unlink(missing_ok=True)
+                changed = False
+                if isinstance(files, list) and rel_name in files:
+                    data["files"] = [f for f in files if f != rel_name]
+                    changed = True
+                sources = data.get("file_sources")
+                if isinstance(sources, dict) and rel_name in sources:
+                    del sources[rel_name]
+                    changed = True
+                if changed:
+                    atomic_write(manifest, json.dumps(data, indent=2))
             except (json.JSONDecodeError, OSError):
                 pass
         return True
@@ -187,30 +274,239 @@ def load_reports_for_game(app_id: str) -> list[ProtonDBReport]:
     Returns an empty list if no dump file is found or the AppID
     has no matching reports.
     """
+    global _cache
     dump_path = find_dump_file()
     if not dump_path:
+        _cache = None
         return []
 
+    app_id = str(app_id)
     # Directory of extracted JSON reports (from tar.gz -> reports/*.json)
     if dump_path.is_dir():
         game_file = dump_path / f"{app_id}.json"
-        if game_file.exists():
-            return _load_reports_from_json_file(game_file)
+        if not game_file.is_file():
+            return []
+        source = game_file
+    else:
+        source = dump_path
+
+    try:
+        st = source.stat()
+        signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    except OSError as e:
+        print(f"Warning: failed to read ProtonDB dump: {e}")
         return []
 
-    # Flat file
+    if dump_path.is_dir():
+        cached = _directory_cache.get(source)
+        if cached and cached[0] == signature:
+            return cached[1]
+        reports = _load_reports_from_json_file(source)
+        _directory_cache[source] = (signature, reports)
+        return reports
+
+    if _cache and _cache[0] == source and _cache[1] == signature:
+        cached_index = _cache[2]
+        if isinstance(cached_index, PersistentIndex):
+            try:
+                return cached_index.load(app_id)
+            except ReportIndexError:
+                pass  # Rebuild a missing or damaged index.
+        else:
+            return cached_index.get(app_id, [])
+
+    _cache = None  # Release the previous dump before loading another one.
+    suffix = dump_path.suffix.lower()
+    if suffix == ".gz":
+        return []
+
+    index_path = _index_path()
+    expected = metadata_for(source, signature)
+    if index_path.is_file():
+        persistent = PersistentIndex(index_path, expected)
+        try:
+            reports = persistent.load(app_id)
+            _cache = (source, signature, persistent)
+            return reports
+        except ReportIndexError:
+            pass
+
+    index: dict[str, list[ProtonDBReport]] = {}
+    try:
+        write_index(index_path, expected, _iter_dump_reports(dump_path), source, signature)
+        persistent = PersistentIndex(index_path, expected)
+        reports = persistent.load(app_id)
+        _cache = (source, signature, persistent)
+        return reports
+    except (sqlite3.Error, ReportIndexError) as e:
+        print(f"Warning: failed to save ProtonDB index: {e}")
+    except OSError as e:
+        # A missing or unreadable source is reported by the fallback loader.
+        if dump_path.is_file():
+            print(f"Warning: failed to save ProtonDB index: {e}")
+    except (ValueError, csv.Error, AttributeError, TypeError) as e:
+        print(f"Warning: failed to read ProtonDB dump: {e}")
+        _cache = (source, signature, {})
+        return []
+
+    try:
+        for entry_id, report in _iter_dump_reports(dump_path):
+            index.setdefault(entry_id, []).append(report)
+    except (OSError, ValueError, csv.Error, AttributeError, TypeError) as e:
+        print(f"Warning: failed to read ProtonDB dump: {e}")
+        index = {}
+
+    _cache = (source, signature, index)
+    return index.get(app_id, [])
+
+
+def _index_path() -> Path:
+    return _USER_DATA_DIR / ".protondb-index.sqlite3"
+
+
+def _iter_dump_reports(dump_path: Path):
     suffix = dump_path.suffix.lower()
     if suffix == ".csv":
-        return _load_reports_csv(dump_path, app_id)
+        with dump_path.open("r", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                row_id = (row.get("app_id", "") or row.get("steam_id", "") or "").strip()
+                report = _row_to_report(row)
+                if report:
+                    yield row_id, _compact(report)
     elif suffix == ".json":
-        # Try the flat reports_*.json format first (GitHub dump)
-        if dump_path.name.startswith("reports_"):
-            return _load_reports_flat_array(dump_path, app_id)
-        return _load_reports_flat_json(dump_path, app_id)
-    elif suffix == ".gz":
-        return []
+        flat = dump_path.name.startswith("reports_")
+        for entry_id, entry in _iter_json_entries(dump_path, flat):
+            if flat:
+                report = _parse_legacy_report(entry, entry_id, compact=True)
+            else:
+                report = _parse_json_report(entry, entry_id)
+            if report:
+                yield entry_id, _compact(report)
 
-    return []
+
+_cache = None
+_directory_cache: dict[Path, tuple] = {}
+
+
+def clear_cache() -> None:
+    """Discard cached reports after downloading or deleting data."""
+    global _cache
+    _cache = None
+    _directory_cache.clear()
+
+
+def _compact(report: ProtonDBReport) -> ProtonDBReport:
+    """Discard report text that recommendations do not use."""
+    report.system_info = None
+    report.comments = None
+    report.author = ""
+    return report
+
+
+def _iter_array(f):
+    """Yield elements of a JSON array without loading the entire file."""
+    decoder = json.JSONDecoder()
+    buffer = ""
+    pos = 0
+    eof = False
+
+    def fill() -> None:
+        nonlocal buffer, pos, eof
+        chunk = f.read(1024 * 1024)
+        buffer = buffer[pos:] + chunk
+        pos = 0
+        if not chunk:
+            eof = True
+
+    def skip_space() -> None:
+        nonlocal pos
+        while True:
+            while pos < len(buffer) and buffer[pos].isspace():
+                pos += 1
+            if pos < len(buffer) or eof:
+                return
+            fill()
+
+    fill()
+    if buffer.startswith("\ufeff"):
+        pos = 1
+    skip_space()
+    if pos >= len(buffer) or buffer[pos] != "[":
+        raise ValueError("Expected a JSON array.")
+    pos += 1
+    first = True
+    while True:
+        skip_space()
+        if pos >= len(buffer):
+            raise ValueError("Unexpected end of JSON array.")
+        if buffer[pos] == "]":
+            pos += 1
+            skip_space()
+            if pos < len(buffer):
+                raise ValueError("Unexpected data after JSON array.")
+            return
+        if not first:
+            if buffer[pos] != ",":
+                raise ValueError("Expected a comma in JSON array.")
+            pos += 1
+            skip_space()
+            if pos < len(buffer) and buffer[pos] == "]":
+                raise ValueError("Unexpected trailing comma in JSON array.")
+        first = False
+
+        while True:
+            try:
+                value, end = decoder.raw_decode(buffer, pos)
+                # A number at the end of a chunk may be incomplete.
+                if end == len(buffer) and not eof:
+                    raise json.JSONDecodeError("Incomplete value", buffer, pos)
+                pos = end
+                break
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                # Append another chunk while retaining the current buffer.
+                chunk = f.read(1024 * 1024)
+                if chunk:
+                    buffer += chunk
+                else:
+                    eof = True
+        yield value
+        if pos >= 1024 * 1024:
+            buffer = buffer[pos:]
+            pos = 0
+
+
+def _iter_json_entries(path: Path, flat: bool):
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        first = f.read(1)
+        while first and first.isspace():
+            first = f.read(1)
+        f.seek(0)
+
+        if first == "[":
+            for entry in _iter_array(f):
+                if not isinstance(entry, dict):
+                    continue
+                if flat:
+                    app = entry.get("app") or {}
+                    steam = app.get("steam") or {} if isinstance(app, dict) else {}
+                    entry_id = (
+                        (steam.get("appId", "") if isinstance(steam, dict) else "")
+                        or entry.get("steamId", "")
+                        or ""
+                    )
+                else:
+                    entry_id = entry.get("app_id", "")
+                yield str(entry_id), entry
+        elif not flat:
+            data = json.load(f)
+            if isinstance(data, dict):
+                for entry_id, entries in data.items():
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            if isinstance(entry, dict):
+                                yield str(entry_id), entry
 
 
 # ─── GitHub Dump Download & Extraction ────────────────────────────────────
@@ -225,6 +521,8 @@ def _get_latest_dump_url() -> Optional[str]:
 
 def list_available_dumps() -> list[dict]:
     """List all available data dump archives from the GitHub repo, sorted newest-first."""
+    global last_download_error
+    last_download_error = None
     try:
         import urllib.request
         req = urllib.request.Request(_GITHUB_API)
@@ -249,7 +547,8 @@ def list_available_dumps() -> list[dict]:
         # Sort by date descending (newest first)
         archives.sort(key=lambda a: a["date_key"], reverse=True)
         return archives
-    except Exception:
+    except Exception as e:
+        last_download_error = f"{type(e).__name__}: {e}"
         return []
 
 
@@ -278,61 +577,129 @@ def _parse_dump_date(name: str) -> tuple[int, int, int]:
     return (year, month, day)
 
 
+last_download_error: Optional[str] = None
+
+
+def _safe_extract(tar: tarfile.TarFile, dest_dir: Path) -> list[str]:
+    """Extract regular files and directories safely on every supported Python."""
+    import shutil
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    root = dest_dir.resolve()
+    extracted: list[str] = []
+
+    # Validate the whole archive before installing any of its contents.
+    members = tar.getmembers()
+    for member in members:
+        name = Path(member.name)
+        target = dest_dir / name
+        if name.is_absolute() or ".." in name.parts:
+            raise tarfile.TarError(f"Unsafe path in archive: {member.name}")
+        resolved = target.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise tarfile.TarError(f"Unsafe path in archive: {member.name}")
+        if not (member.isfile() or member.isdir()):
+            raise tarfile.TarError(f"Unsupported entry in archive: {member.name}")
+        current = dest_dir
+        for part in name.parts:
+            current = current / part
+            if current.is_symlink():
+                raise tarfile.TarError(f"Archive path crosses a symbolic link: {member.name}")
+
+    with tempfile.TemporaryDirectory(prefix=".extract-", dir=dest_dir) as staging:
+        stage = Path(staging)
+        for member in members:
+            relative = Path(member.name)
+            if relative == Path("."):
+                continue
+            target = stage / relative
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = tar.extractfile(member)
+            if source is None:
+                raise tarfile.TarError(f"Cannot read archive entry: {member.name}")
+            with source, target.open("wb") as out:
+                shutil.copyfileobj(source, out, length=1024 * 1024)
+            extracted.append(relative.as_posix())
+
+        for relative_name in extracted:
+            target = dest_dir / relative_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(stage / relative_name, target)
+    return extracted
+
+
 def download_and_extract(dump_url: str) -> bool:
     """Download a ProtonDB data dump tar.gz and extract it.
 
-    Returns True on success, False on failure.
+    Returns True on success, False on failure. The failure reason is stored in
+    ``last_download_error``.
     """
-    ensure_config_dir()
+    global last_download_error
+    import urllib.request
+
+    last_download_error = None
     dest_dir = _USER_DATA_DIR
+    tmp_path: Optional[str] = None
 
     try:
-        import urllib.request
-        import urllib.error
-
-        # Download to temp file
+        ensure_config_dir()
         with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
             tmp_path = tmp.name
             req = urllib.request.Request(dump_url)
             req.add_header("User-Agent", "ProtonTune/0.1")
             with urllib.request.urlopen(req, timeout=300) as response:
                 while True:
-                    chunk = response.read(8192)
+                    chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
                     tmp.write(chunk)
 
-        # Extract to data directory
         with tarfile.open(tmp_path, "r:gz") as tar:
-            tar.extractall(path=dest_dir, filter="data")
+            extracted = _safe_extract(tar, dest_dir)
 
-        # Clean up temp file
-        os.unlink(tmp_path)
+        previous = _read_manifest(dest_dir)
+        file_sources: dict[str, str] = {}
+        old_sources = previous.get("file_sources", {})
+        if isinstance(old_sources, dict):
+            file_sources.update({
+                k: v for k, v in old_sources.items()
+                if isinstance(k, str) and isinstance(v, str) and (dest_dir / k).exists()
+            })
+        else:
+            old_sources = {}
+        previous_files = previous.get("files", [])
+        if isinstance(previous_files, list):
+            for name in previous_files:
+                if isinstance(name, str) and (dest_dir / name).exists():
+                    file_sources.setdefault(name, str(previous.get("source", "")))
 
-        # Write manifest with all extracted JSON files
-        extracted: list[str] = []
-        for p in Path(dest_dir).rglob("*.json"):
-            if p.name != ".extracted.json":
-                extracted.append(p.relative_to(dest_dir).as_posix())
+        json_files = [name for name in extracted if name.endswith(".json")]
+        for name in json_files:
+            file_sources[name] = dump_url
+
         manifest = {
             "source": dump_url,
             "extracted_at": datetime.now().isoformat(),
-            "files": sorted(extracted),
+            "files": sorted(json_files),
+            "file_sources": file_sources,
         }
-        (dest_dir / ".extracted.json").write_text(
-            json.dumps(manifest, indent=2)
-        )
-
+        atomic_write(dest_dir / ".extracted.json", json.dumps(manifest, indent=2))
+        clear_cache()
         return True
 
-    except (urllib.error.URLError, OSError, tarfile.TarError, json.JSONDecodeError) as e:
-        # Clean up temp file on error
-        if "tmp_path" in locals():
+    except Exception as e:
+        last_download_error = f"{type(e).__name__}: {e}"
+        clear_cache()
+        return False
+    finally:
+        if tmp_path:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-        return False
 
 
 # ─── JSON Report Parsing ──────────────────────────────────────────────────
@@ -424,52 +791,15 @@ def _parse_json_report(entry: dict, app_id: str) -> Optional[ProtonDBReport]:
         rating=rating or None,
         comments=comments or None,
         launch_options=launch_options or None,
+        variant=variant or None,
     )
 
 
-def _load_reports_flat_array(path: Path, app_id: str) -> list[ProtonDBReport]:
-    """Load reports from the flat reports_*.json array format (GitHub dump).
-
-    This format is a single JSON array where each entry uses a nested structure:
-    {
-        "app": {"steam": {"appId": "..."}, "title": "..."},
-        "responses": {"verdict": "yes|no", "protonVersion": "...", "launchOptions": "..."},
-        "timestamp": 1234567890,
-        "systemInfo": {"gpu": "...", "gpuDriver": "...", "os": "..."}
-    }
-    """
-    reports: list[ProtonDBReport] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            data = json.load(f)
-
-        if not isinstance(data, list):
-            return []
-
-        for entry in data:
-            if not isinstance(entry, dict):
-                continue
-
-            # Extract AppID from nested structure
-            entry_app_id = (
-                entry.get("app", {}).get("steam", {}).get("appId", "")
-                or entry.get("steamId", "")
-                or ""
-            )
-            if str(entry_app_id) != app_id:
-                continue
-
-            report = _parse_legacy_report(entry, app_id)
-            if report:
-                reports.append(report)
-
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"Warning: failed to read ProtonDB dump: {e}")
-
-    return reports
 
 
-def _parse_legacy_report(entry: dict, app_id: str) -> Optional[ProtonDBReport]:
+def _parse_legacy_report(
+    entry: dict, app_id: str, compact: bool = False
+) -> Optional[ProtonDBReport]:
     """Parse a report entry from the legacy flat JSON array format.
 
     Handles the structure:
@@ -522,7 +852,7 @@ def _parse_legacy_report(entry: dict, app_id: str) -> Optional[ProtonDBReport]:
         steam_id=app_id,
         reported_at=reported_at,
         author=responses.get("author", "anonymous"),
-        system_info=json.dumps(system_info) if system_info else None,
+        system_info=json.dumps(system_info) if system_info and not compact else None,
         gpu=system_info.get("gpu", "") or None,
         gpu_driver=system_info.get("gpuDriver", "") or None,
         os=system_info.get("os", "") or None,
@@ -531,51 +861,14 @@ def _parse_legacy_report(entry: dict, app_id: str) -> Optional[ProtonDBReport]:
         rating=rating,
         comments=responses.get("notes", {}).get("extra", "") if isinstance(responses.get("notes"), dict) else None,
         launch_options=responses.get("launchOptions", "") or None,
+        variant=responses.get("variant") or entry.get("variant") or None,
     )
 
 
 # ─── Flat File Parsing (legacy CSV/JSON support) ──────────────────────────
 
-def _load_reports_csv(path: Path, app_id: str) -> list[ProtonDBReport]:
-    """Load reports from a CSV dump, filtered by AppID."""
-    reports: list[ProtonDBReport] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                row_app_id = (row.get("app_id", "") or row.get("steam_id", "") or "").strip()
-                if row_app_id != app_id:
-                    continue
-                report = _row_to_report(row)
-                if report:
-                    reports.append(report)
-    except (OSError, csv.Error) as e:
-        print(f"Warning: failed to read ProtonDB dump: {e}")
-
-    return reports
 
 
-def _load_reports_flat_json(path: Path, app_id: str) -> list[ProtonDBReport]:
-    """Load reports from a flat JSON file, filtered by AppID."""
-    reports: list[ProtonDBReport] = []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-
-        if isinstance(data, dict):
-            entries = data.get(app_id, [])
-        elif isinstance(data, list):
-            entries = [e for e in data if str(e.get("app_id", "")) == app_id]
-        else:
-            entries = []
-
-        for entry in entries:
-            report = _parse_json_report(entry, app_id)
-            if report:
-                reports.append(report)
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"Warning: failed to read ProtonDB dump: {e}")
-
-    return reports
 
 
 def _row_to_report(row: dict) -> Optional[ProtonDBReport]:
@@ -599,6 +892,7 @@ def _row_to_report(row: dict) -> Optional[ProtonDBReport]:
         rating=row.get("rating"),
         comments=row.get("comments"),
         launch_options=row.get("launch_options") or row.get("options"),
+        variant=row.get("variant") or None,
     )
 
 
